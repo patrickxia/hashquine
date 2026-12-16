@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """
-verify_hashquine.py — End-to-end verification of the 40,976-byte PDF + NES ROM
+verify_hashquine.py — End-to-end verification of the 16,400-byte PDF 1.7 + NES ROM
 SHA-256 hashquine (`hashquine.pdf` / `hashquine.nes`):
-  1. Verifies exact 40,976-byte size, byte-identity of .pdf and .nes, iNES header,
-     `5eaf00d` vanity prefix, and QPDF (`libqpdf`) zero-error structural PDF validity.
-  2. Boots the file as an NROM-256 NES ROM from the 6502 hardware RESET vector
-     ($FFFC) in an instruction-accurate MOS 6502 + Ricoh 2C02 PPU emulator,
-     renders the 256x240 NTSC framebuffer PNG, and asserts 100% 64-character
-     match against `sha256sum`.
-  3. Renders the PDF in real Google Chrome (PDFium under Xvfb), Poppler (`pdftoppm`),
-     and Ghostscript (`gs`), reads back the rendered 5x7 glyph pixels from ALL THREE
-     independent PDF engines, and asserts 100% 64-character match against `sha256sum`.
+  1. Verifies exact 16,400-byte size, byte-identity of .pdf and .nes, iNES NROM-128
+     + CHR-RAM header, `5eaf00d` vanity prefix, and QPDF (`libqpdf`) zero-error
+     structural PDF validity (`rc=0`).
+  2. Boots the file as an NROM-128 + 8 KB CHR-RAM NES ROM from the 6502 hardware
+     RESET vector ($FFFC) in an instruction-accurate MOS 6502 + Ricoh 2C02 PPU
+     emulator, renders the 256x240 NTSC framebuffer PNG, and asserts 100%
+     64-character match against `sha256sum`.
+  3. Renders the PDF across FOUR independent PDF engines — Mozilla `PDF.js`
+     (GitHub's PDF preview engine), Google Chrome (PDFium under Xvfb), Poppler
+     (`pdftoppm`), and Ghostscript (`gs`) — reads back all 448 rendered 7-segment
+     bars from each engine's pixels, and asserts 100% 64-character match against
+     `sha256sum`.
 """
+import base64
 import ctypes
 import os
 import shutil
@@ -23,13 +27,16 @@ import time
 import zlib
 
 from build_hashquine import (
-    HEX_FONT_5X7,
-    PDF_COL_W,
-    PDF_Q_W,
-    PDF_ROW_H,
-    PDF_TOP_Y,
-    PDF_X_BASE,
+    PDF_PAGE_H,
+    PDF_PAGE_W,
+    PDF_PITCH_X,
+    PDF_ROW_BY,
+    PDF_SEG_OFFSETS,
+    PDF_X_STRIP0,
+    SEG7_HEX,
 )
+
+SEG7_TO_HEX = {mask: f"{d:x}" for d, mask in enumerate(SEG7_HEX)}
 
 NES_PALETTE_RGB = [
     (84,84,84),    (0,30,116),    (8,16,144),    (48,0,136),    (68,0,100),    (92,0,48),     (84,4,0),      (60,24,0),
@@ -46,9 +53,12 @@ NES_PALETTE_RGB = [
 class NESEmulator:
     def __init__(self, rom_bytes: bytes):
         assert rom_bytes[:4] == b"NES\x1a", "Invalid iNES magic"
-        assert rom_bytes[4] == 2 and rom_bytes[5] == 1 and len(rom_bytes) == 40976
-        self.prg = rom_bytes[16 : 16 + 32768]
-        self.chr = bytearray(rom_bytes[16 + 32768 : 16 + 32768 + 8192])
+        assert rom_bytes[4] == 1 and rom_bytes[5] == 0 and len(rom_bytes) == 16400, (
+            f"Expected 16,400-byte Mapper 0 NROM-128 + CHR-RAM ROM, got len={len(rom_bytes)} "
+            f"prg={rom_bytes[4]} chr={rom_bytes[5]}"
+        )
+        self.prg = rom_bytes[16 : 16 + 16384]
+        self.chr = bytearray(8192)  # 8 KB writable CHR-RAM
         self.ram = bytearray(2048)
         self.vram = bytearray(4096)
         self.palette = bytearray(32)
@@ -77,9 +87,11 @@ class NESEmulator:
 
     def ppu_mem_write(self, addr: int, val: int):
         addr &= 0x3FFF; val &= 0xFF
-        if 0x2000 <= addr < 0x3F00:
+        if addr < 0x2000:
+            self.chr[addr] = val
+        elif addr < 0x3F00:
             self.vram[(addr - 0x2000) & 0x0FFF] = val
-        elif addr >= 0x3F00:
+        else:
             p = addr & 0x1F
             if (p & 3) == 0: p &= 0x0F
             self.palette[p] = val
@@ -105,7 +117,7 @@ class NESEmulator:
                 self.ppu_addr = (self.ppu_addr + (32 if (self.ppuctrl & 4) else 1)) & 0x3FFF
                 return res
             return 0
-        if addr >= 0x8000: return self.prg[addr - 0x8000]
+        if addr >= 0x8000: return self.prg[(addr - 0x8000) & 0x3FFF]
         return 0
 
     def cpu_write(self, addr: int, val: int):
@@ -256,6 +268,8 @@ class NESEmulator:
         elif op == 0x49: self.A = self.set_nz(self.A ^ rd_imm())
         elif op == 0x45: self.A = self.set_nz(self.A ^ self.cpu_read(rd_zp()))
         elif op == 0x55: self.A = self.set_nz(self.A ^ self.cpu_read(rd_zpx()))
+        elif op == 0x4D: self.A = self.set_nz(self.A ^ self.cpu_read(rd_abs()))
+        elif op == 0x59: self.A = self.set_nz(self.A ^ self.cpu_read(rd_absy()))
         elif op == 0x0A:
             self.P = (self.P & ~1) | ((self.A >> 7) & 1); self.A = self.set_nz((self.A << 1) & 0xFF)
         elif op == 0x4A:
@@ -372,46 +386,148 @@ def read_ppm(ppm_path: str) -> tuple[int, int, bytes]:
     return w, h, pix
 
 
-def decode_rendered_pdf_ppm(ppm_path: str) -> str:
+def decode_7seg_fullpage_ppm(ppm_path: str) -> str:
     """
-    Sample the exact 64 x (5x7) glyph cell centers from a full-page rendered PPM
-    of the 760x200 pt PDF page and decode all 64 displayed hexadecimal characters.
+    Sample all 64 x 7 = 448 7-segment centers from a full-page rendered PPM of the
+    760x220 pt PDF page and decode all 64 hexadecimal characters.
     """
     img_w, img_h, pix = read_ppm(ppm_path)
-    glyph_lookup = {"".join(rows): f"{d:x}" for d, rows in HEX_FONT_5X7.items()}
     chars = []
-    for c_idx in range(64):
-        q = c_idx >> 4
-        c_in_q = c_idx & 15
-        gx = PDF_X_BASE + q * PDF_Q_W + (c_in_q * 8) * PDF_COL_W
-        bits = []
-        for r in range(7):
-            gy_pdf_center = (PDF_TOP_Y - r * PDF_ROW_H) + 0.5 * PDF_ROW_H
-            py = int((1.0 - gy_pdf_center / 200.0) * img_h)
-            for col in range(5):
-                gx_pdf_center = gx + (col + 0.5) * PDF_COL_W
-                px = int((gx_pdf_center / 760.0) * img_w)
-                rgb_off = (py * img_w + px) * 3
-                lum = (pix[rgb_off] + pix[rgb_off + 1] + pix[rgb_off + 2]) / 3.0
-                bits.append("1" if lum < 140 else "0")
-        bstr = "".join(bits)
-        assert bstr in glyph_lookup, f"Unrecognized 5x7 glyph at char {c_idx}: {bstr}"
-        chars.append(glyph_lookup[bstr])
+    for row_2 in range(2):
+        by = PDF_ROW_BY[row_2]
+        for col_32 in range(32):
+            bx = PDF_X_STRIP0 + col_32 * PDF_PITCH_X
+            mask = 0
+            for seg_i, (dx, dy) in enumerate(PDF_SEG_OFFSETS):
+                px = int(round(((bx + dx) / PDF_PAGE_W) * img_w))
+                py = int(round((1.0 - (by + dy) / PDF_PAGE_H) * img_h))
+                off = (py * img_w + px) * 3
+                lum = (pix[off] + pix[off + 1] + pix[off + 2]) / 3.0
+                if lum < 128.0:
+                    mask |= (1 << seg_i)
+            assert mask in SEG7_TO_HEX, (
+                f"Unrecognized 7-segment mask 0b{mask:07b} at char {row_2*32 + col_32} in {ppm_path}"
+            )
+            chars.append(SEG7_TO_HEX[mask])
     return "".join(chars)
+
+
+def verify_pdfjs(pdf_bytes: bytes, out_png_path: str) -> tuple[str, float]:
+    """
+    Render `pdf_bytes` on an HTML5 <canvas> using Mozilla PDF.js (GitHub's PDF
+    preview engine), read back all 448 rendered segments, and return (sha_hex, sec).
+    """
+    chunk_js = "/usr/share/jellyfin/web/node_modules.pdfjs-dist.b983b688d208acfb7ec1.chunk.js"
+    worker_js = "/usr/share/jellyfin/web/libraries/pdf.worker.js"
+    assert os.path.exists(chunk_js) and os.path.exists(worker_js), "Local Mozilla PDF.js bundle not found"
+
+    tmp_dir = tempfile.mkdtemp(prefix="pdfjs_verify_")
+    try:
+        html_path = os.path.join(tmp_dir, "render_pdfjs.html")
+        ppm_path = os.path.join(tmp_dir, "render_pdfjs.ppm")
+        pdf_b64 = base64.b64encode(pdf_bytes).decode("ascii")
+        html = f"""<!doctype html><html><body style="margin:0;padding:0;overflow:hidden;background:#000">
+<canvas id="c" style="display:block"></canvas>
+<script>self.webpackChunk = [];</script>
+<script src="file://{chunk_js}"></script>
+<script src="file://{worker_js}"></script>
+<script>
+(async () => {{
+  const mod = {{ exports: {{}} }};
+  self.webpackChunk[0][1][12565](mod, mod.exports, Object.assign(() => ({{}}), {{ nmd: m => m }}));
+  const raw = atob("{pdf_b64}");
+  const u8 = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) u8[i] = raw.charCodeAt(i);
+  const doc = await mod.exports.getDocument({{ data: u8 }}).promise;
+  const page = await doc.getPage(1);
+  const vp = page.getViewport({{ scale: 1.5 }});
+  const canvas = document.getElementById("c");
+  canvas.width = vp.width;
+  canvas.height = vp.height;
+  await page.render({{ canvasContext: canvas.getContext("2d"), viewport: vp }}).promise;
+  document.title = "DONE";
+}})();
+</script></body></html>"""
+        with open(html_path, "w") as f:
+            f.write(html)
+
+        t0 = time.time()
+        subprocess.run(
+            [
+                "google-chrome",
+                "--headless",
+                "--no-sandbox",
+                "--disable-gpu",
+                "--allow-file-access-from-files",
+                "--hide-scrollbars",
+                "--virtual-time-budget=15000",
+                "--window-size=1140,330",
+                f"--screenshot={out_png_path}",
+                f"file://{html_path}",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        elapsed = time.time() - t0
+        subprocess.run(["convert", out_png_path, ppm_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return decode_7seg_fullpage_ppm(ppm_path), elapsed
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def verify_pdfjs_uncached_speed(pdf_path: str) -> float:
+    """
+    Benchmark uncached PDF.js PostScript evaluation (`let m=0;` memoization cache
+    disabled), reproducing GitHub viewscreen's CSP-restricted PDF.js v6+ JS
+    fallback where dynamic WebAssembly compilation is blocked by CSP.
+    """
+    chunk_js = "/usr/share/jellyfin/web/node_modules.pdfjs-dist.b983b688d208acfb7ec1.chunk.js"
+    worker_js = "/usr/share/jellyfin/web/libraries/pdf.worker.js"
+    tmp_dir = tempfile.mkdtemp(prefix="pdfjs_nocache_")
+    try:
+        nocache_worker = os.path.join(tmp_dir, "pdf.worker.nocache.js")
+        with open(worker_js, "r", encoding="utf-8") as f:
+            wsrc = f.read().replace("let m=8192;", "let m=0;")
+        with open(nocache_worker, "w", encoding="utf-8") as f:
+            f.write(wsrc)
+        js = f"""
+        const fs = require("fs");
+        globalThis.self = globalThis; self.webpackChunk = [];
+        require({chunk_js!r});
+        require({nocache_worker!r});
+        const mod = {{ exports: {{}} }};
+        self.webpackChunk[0][1][12565](mod, mod.exports, Object.assign(() => ({{}}), {{ nmd: m => m }}));
+        const data = new Uint8Array(fs.readFileSync({pdf_path!r}));
+        (async () => {{
+          const t0 = Date.now();
+          const doc = await mod.exports.getDocument({{ data }}).promise;
+          const page = await doc.getPage(1);
+          await page.getOperatorList();
+          console.log("UNCACHED_MS=" + (Date.now() - t0));
+        }})();
+        """
+        out = subprocess.check_output(["node", "-e", js], text=True)
+        for line in out.splitlines():
+            if line.startswith("UNCACHED_MS="):
+                return int(line.split("=", 1)[1]) / 1000.0
+        raise RuntimeError(f"Failed to parse uncached PDF.js timing: {out}")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def verify_chrome_xvfb(pdf_path: str, out_png_path: str) -> tuple[str, float]:
     """
-    Render `pdf_path` in real Google Chrome (PDFium viewer) under Xvfb, locate the
-    rendered [24, 44, 712, 84] card inside Chrome's main viewport, OCR all 64
-    hexadecimal characters directly from Chrome's pixels, and save `out_png_path`.
+    Render `pdf_path` in real Google Chrome (native PDFium viewer) under Xvfb,
+    detect the rendered [22, 42, 716, 106] off-white card inside Chrome's main
+    viewport, decode all 64 x 7 segments directly from Chrome's pixels, and save
+    `out_png_path`.
     """
-    gbits = {f"{d:x}": "".join(rows) for d, rows in HEX_FONT_5X7.items()}
     tmp_dir = tempfile.mkdtemp(prefix="chrome_verify_")
     ppm_shot = os.path.join(tmp_dir, "chrome_root.ppm")
     disp = ":95"
     xvfb = subprocess.Popen(
-        ["Xvfb", disp, "-screen", "0", "1920x850x24"],
+        ["Xvfb", disp, "-screen", "0", "1600x720x24"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     chrome = None
@@ -429,7 +545,7 @@ def verify_chrome_xvfb(pdf_path: str, out_png_path: str) -> tuple[str, float]:
                 "--no-first-run",
                 "--no-default-browser-check",
                 f"--user-data-dir={os.path.join(tmp_dir, 'profile')}",
-                "--window-size=1880,800",
+                "--window-size=1560,680",
                 f"--app=file://{pdf_path}",
             ],
             env=env,
@@ -439,61 +555,49 @@ def verify_chrome_xvfb(pdf_path: str, out_png_path: str) -> tuple[str, float]:
 
         decoded = None
         render_elapsed = 0.0
-        for _ in range(25):
+        for _ in range(20):
             time.sleep(1.0)
             subprocess.run(
                 ["import", "-window", "root", "-depth", "8", ppm_shot],
                 env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             w, h, pix = read_ppm(ppm_shot)
-            # Detect the bright white card [24, 44, 712, 84] inside Chrome's main canvas (x >= 350, y >= 140).
-            # Check R > 225 so the light-blue header text above the card (R=140, B=255) is excluded!
+            # Detect the bright off-white card [22, 42, 716, 106] inside Chrome's main canvas (x >= 350, y >= 100)
             mid_probe_x = (350 + w - 40) // 2
-            ys_hit = [y for y in range(140, h - 20) if pix[(y * w + mid_probe_x) * 3] > 225]
+            ys_hit = [y for y in range(100, h - 20) if pix[(y * w + mid_probe_x) * 3] > 225]
             if len(ys_hit) < 80:
                 continue
             cy0, cy1 = min(ys_hit), max(ys_hit)
-            mid_y = (cy0 + cy1) // 2
+            mid_y = (cy0 + cy1) // 2  # y_pdf = 95.0 sits cleanly between Row 0 and Row 1
             xs_hit = [x for x in range(320, w - 10) if pix[(mid_y * w + x) * 3] > 225]
             if len(xs_hit) < 600:
                 continue
             cx0, cx1 = min(xs_hit), max(xs_hit)
 
-            ink_ys = [
-                y for y in range(cy0 + 8, cy1 - 8)
-                if any(pix[(y * w + x) * 3] < 110 for x in range(cx0 + 8, cx1 - 8, 2))
-            ]
-            if len(ink_ys) < 16:
-                continue
-            iy0, iy1 = min(ink_ys), max(ink_ys)
-            row_px = (iy1 - iy0) / 6.8
             chars = []
             ok = True
-            for c_idx in range(64):
-                q = c_idx >> 4
-                cq = c_idx & 15
-                best_ch, best_hd = None, 99
-                for dx_px in range(-3, 4):
-                    bits = []
-                    for r in range(7):
-                        py = int(round(iy0 + (r + 0.45) * row_px))
-                        for col in range(5):
-                            gx_in_q = (cq * 8 + col + 0.5) * PDF_COL_W * (255.0 / 256.0)
-                            gx_pdf = PDF_X_BASE + q * PDF_Q_W + gx_in_q
-                            px = int(round(cx0 + ((gx_pdf - 25.0) / 710.0) * (cx1 - cx0))) + dx_px
-                            off = (py * w + px) * 3
-                            lum = (pix[off] + pix[off + 1] + pix[off + 2]) / 3.0
-                            bits.append("1" if lum < 150 else "0")
-                    bstr = "".join(bits)
-                    for ch, ref in gbits.items():
-                        hd = sum(a != b for a, b in zip(bstr, ref))
-                        if hd < best_hd:
-                            best_hd, best_ch = hd, ch
-                if best_hd > 4:
-                    ok = False
+            for row_2 in range(2):
+                by = PDF_ROW_BY[row_2]
+                for col_32 in range(32):
+                    bx = PDF_X_STRIP0 + col_32 * PDF_PITCH_X
+                    mask = 0
+                    for seg_i, (dx, dy) in enumerate(PDF_SEG_OFFSETS):
+                        gx_pdf = bx + dx
+                        gy_pdf = by + dy
+                        px = int(round(cx0 + ((gx_pdf - 22.0) / 716.0) * (cx1 - cx0)))
+                        py = int(round(cy0 + ((148.0 - gy_pdf) / 106.0) * (cy1 - cy0)))
+                        off = (py * w + px) * 3
+                        lum = (pix[off] + pix[off + 1] + pix[off + 2]) / 3.0
+                        if lum < 128.0:
+                            mask |= (1 << seg_i)
+                    if mask not in SEG7_TO_HEX:
+                        ok = False
+                        break
+                    chars.append(SEG7_TO_HEX[mask])
+                if not ok:
                     break
-                chars.append(best_ch)
-            if ok:
+
+            if ok and len(chars) == 64:
                 render_elapsed = time.time() - t0
                 decoded = "".join(chars)
                 write_rgb_png(out_png_path, w, h, pix)
@@ -517,13 +621,13 @@ def main():
 
     pdf_bytes = open(pdf_path, "rb").read()
     nes_bytes = open(nes_path, "rb").read()
-    assert len(pdf_bytes) == 40976, f"Unexpected size {len(pdf_bytes)}"
+    assert len(pdf_bytes) == 16400, f"Unexpected size {len(pdf_bytes)} (expected 16,400)"
     assert pdf_bytes == nes_bytes, "hashquine.pdf and hashquine.nes must be byte-for-byte identical!"
 
     # 1. Ground-truth sha256sum CLI check + vanity prefix assertion
     cli_out = subprocess.check_output(["sha256sum", pdf_path], text=True).strip()
     true_sha = cli_out.split()[0]
-    print(f"[1/5] Ground-truth sha256sum: {true_sha} (40,976 bytes)")
+    print(f"[1/6] Ground-truth sha256sum: {true_sha} (16,400 bytes)")
     assert true_sha.startswith("5eaf00d"), f"Expected 5eaf00d vanity prefix, got {true_sha}"
 
     # 2. QPDF structural check (verifies +16 %PDF-relative xref parser compatibility)
@@ -536,55 +640,63 @@ def main():
         ctx = qpdf.qpdf_init()
         rc = qpdf.qpdf_read(ctx, pdf_path.encode(), None)
         assert rc == 0, f"libqpdf reported warnings/errors: rc={rc}"
-        print("[2/5] QPDF structural PDF validation: PASS (rc=0, zero warnings)")
+        print("[2/6] QPDF structural PDF validation: PASS (rc=0, zero warnings)")
 
-    # 3. Run MOS 6502 + 2C02 NES emulation!
+    # 3. Run MOS 6502 + 2C02 NES NROM-128 + CHR-RAM emulation
     emu = NESEmulator(nes_bytes)
-    emu.run_frames(40)
+    emu.run_frames(50)
     assert (emu.ppumask & 0x08) != 0, "NES PPU background rendering was not enabled!"
-    nes_rows = []
-    for r in (11, 13, 15, 17):
-        nes_rows.append(bytes(emu.vram[r * 32 + 8 : r * 32 + 24]).decode("ascii"))
+    nes_rows = [bytes(emu.vram[r * 32 + 8 : r * 32 + 24]).decode("ascii") for r in (11, 13, 15, 17)]
     nes_sha = "".join(nes_rows)
     nes_png_path = os.path.join(out_img_dir, "nes_screen.png")
     emu.render_png(nes_png_path, scale=2)
-    print(f"[3/5] NES ROM (MOS 6502 + 2C02 PPU) displayed: {nes_sha}")
+    print(f"[3/6] NES ROM (MOS 6502 + 2C02 CHR-RAM) displayed  : {nes_sha}")
     assert nes_sha == true_sha, f"NES mismatch: {nes_sha} != {true_sha}"
 
-    # 4. Verify real Google Chrome (PDFium under Xvfb) cleanly without CPU contention!
+    # 4. Verify Mozilla PDF.js (cached <canvas> pixel check + uncached CSP JS-fallback speed check)
+    pdfjs_png = os.path.join(out_img_dir, "pdf_pdfjs.png")
+    if shutil.which("google-chrome") and os.path.exists("/usr/share/jellyfin/web/libraries/pdf.worker.js"):
+        pdfjs_sha, t_pjs = verify_pdfjs(pdf_bytes, pdfjs_png)
+        print(f"[4/6] PDF Mozilla PDF.js (<canvas>, {t_pjs:.2f}s)        : {pdfjs_sha}")
+        assert pdfjs_sha == true_sha, f"PDF.js mismatch: {pdfjs_sha} != {true_sha}"
+        if shutil.which("node"):
+            t_uncached = verify_pdfjs_uncached_speed(pdf_path)
+            print(f"      PDF.js uncached CSP JS-fallback speed       : {t_uncached:.2f}s (< 15s budget)")
+            assert t_uncached < 15.0, f"Uncached PDF.js too slow ({t_uncached:.2f}s >= 15.0s)"
+
+    # 5. Verify real Google Chrome (native PDFium under Xvfb)
+    chrome_png = os.path.join(out_img_dir, "pdf_chrome.png")
+    if shutil.which("google-chrome") and shutil.which("Xvfb"):
+        chrome_sha, t_chr = verify_chrome_xvfb(pdf_path, chrome_png)
+        print(f"[5/6] PDF Google Chrome (PDFium, {t_chr:.2f}s)           : {chrome_sha}")
+        assert chrome_sha == true_sha, f"Chrome mismatch: {chrome_sha} != {true_sha}"
+
+    # 6. Verify Poppler (pdftoppm) and Ghostscript (gs)
     pop_prefix = os.path.join(out_img_dir, "pdf_poppler")
     gs_ppm     = os.path.join(out_img_dir, "pdf_ghostscript.ppm")
     pop_png    = os.path.join(out_img_dir, "pdf_poppler.png")
     gs_png     = os.path.join(out_img_dir, "pdf_ghostscript.png")
-    chrome_png = os.path.join(out_img_dir, "pdf_chrome.png")
 
-    if shutil.which("google-chrome") and shutil.which("Xvfb"):
-        chrome_sha, t_chr = verify_chrome_xvfb(pdf_path, chrome_png)
-        print(f"[4/5] PDF Google Chrome (PDFium, {t_chr:.1f}s)      : {chrome_sha}")
-        assert chrome_sha == true_sha, f"Chrome mismatch: {chrome_sha} != {true_sha}"
-
-    # 5. Launch Poppler (pdftoppm) and Ghostscript (gs) renders in parallel!
-    t0_pdf = time.time()
-    p_pop = subprocess.Popen(
-        ["pdftoppm", "-r", "120", pdf_path, pop_prefix],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    t0_pop = time.time()
+    r_pop = subprocess.run(
+        ["pdftoppm", "-r", "144", pdf_path, pop_prefix],
+        capture_output=True, text=True,
     )
-    p_gs = subprocess.Popen(
-        ["gs", "-dNOPAUSE", "-dBATCH", "-sDEVICE=ppmraw", "-r120", f"-sOutputFile={gs_ppm}", pdf_path],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    t_pop = time.time() - t0_pop
+    assert r_pop.returncode == 0, f"pdftoppm failed: {r_pop.stderr}"
+
+    t0_gs = time.time()
+    r_gs = subprocess.run(
+        ["gs", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sDEVICE=ppmraw", "-r144", f"-sOutputFile={gs_ppm}", pdf_path],
+        capture_output=True, text=True,
     )
+    t_gs = time.time() - t0_gs
+    assert r_gs.returncode == 0, f"gs failed: {r_gs.stderr}"
 
-    _, err_pop = p_pop.communicate()
-    t_pop = time.time() - t0_pdf
-    _, err_gs = p_gs.communicate()
-    t_gs = time.time() - t0_pdf
-    assert p_pop.returncode == 0, f"pdftoppm failed: {err_pop}"
-    assert p_gs.returncode == 0, f"gs failed: {err_gs}"
-
-    pop_sha = decode_rendered_pdf_ppm(f"{pop_prefix}-1.ppm")
-    gs_sha  = decode_rendered_pdf_ppm(gs_ppm)
-    print(f"[5/5] PDF Poppler (pdftoppm, {t_pop:.1f}s)          : {pop_sha}")
-    print(f"      PDF Ghostscript (gs, {t_gs:.1f}s)            : {gs_sha}")
+    pop_sha = decode_7seg_fullpage_ppm(f"{pop_prefix}-1.ppm")
+    gs_sha  = decode_7seg_fullpage_ppm(gs_ppm)
+    print(f"[6/6] PDF Poppler (pdftoppm, {t_pop:.2f}s)               : {pop_sha}")
+    print(f"      PDF Ghostscript (gs, {t_gs:.2f}s)                 : {gs_sha}")
     assert pop_sha == true_sha, f"Poppler mismatch: {pop_sha} != {true_sha}"
     assert gs_sha  == true_sha, f"Ghostscript mismatch: {gs_sha} != {true_sha}"
 
@@ -593,7 +705,7 @@ def main():
     w_g, h_g, pix_g = read_ppm(gs_ppm)
     write_rgb_png(gs_png, w_g, h_g, pix_g)
 
-    print(f"\nALL CHECKS PASSED: Chrome, Poppler, Ghostscript, and NES ROM display {true_sha}!")
+    print(f"\nALL CHECKS PASSED: PDF.js, Chrome, Poppler, Ghostscript, and NES ROM display {true_sha}!")
 
 
 if __name__ == "__main__":

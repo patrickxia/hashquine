@@ -1,28 +1,30 @@
 #!/usr/bin/env python3
 """
-build_hashquine.py — Builds a 40,976-byte PDF 1.7 + NES ROM (Mapper 0 NROM-256)
-SHA-256 (`sha256sum`) polyglot hashquine with `5eaf00d` vanity prefix, optimized
-for fast rendering across Google Chrome (PDFium), Poppler, Ghostscript, and NES.
+build_hashquine.py — Builds a 16,400-byte PDF 1.7 + NES ROM (Mapper 0 NROM-128
+with 8 KB CHR-RAM) SHA-256 (`sha256sum`) polyglot hashquine with `5eaf00d`
+vanity prefix, optimized for fast rendering across GitHub's CSP-restricted
+uncached PDF.js fallback (~11s vs ~29s/80s), cached/Wasm PDF.js (~0.4-2.2s),
+Google Chrome (PDFium, ~5s), Ghostscript (~3.3s), Poppler (~4.2s), and NES (~50 frames).
 
-Architecture (40,976 bytes = 16 B iNES header + 32,768 B PRG-ROM + 8,192 B CHR-ROM):
-  * Bytes     0 ..    15 : iNES 1.0 header (Mapper 0 NROM-256: 32 KB PRG, 8 KB CHR)
-  * Bytes    16 .. ~11.2K: PDF 1.7 document, 16-byte whitespace offset absorbers,
-                           Flate-compressed /FunctionType 4 16-bit-limb 3-block SHA-256
-                           calculator + 5x7 monospace hex font, and 28x128-column
-                           scanline /ShadingType 2 strips (aligned 2:1 with PDFium's
-                           256-entry axial LUT and spacer early-exit)
-  * Bytes 28688 .. 32783 : MOS 6502 3-block SHA-256 + 2C02 PPU display engine
-                           ($F000..$FFFF, with NMI/RESET/IRQ vectors at $FFFA..$FFFF)
-  * Bytes 32784 .. 34831 : 128-tile 8x8 2bpp NES CHR-ROM ASCII & box-drawing font
-                           (PPU $0000..$07FF)
-  * Bytes 39800 .. 40831 : Polyglot-aligned PDF xref, trailer, and `5 0 obj`
+Architecture (16,400 bytes = 16 B iNES header + 16,384 B PRG-ROM + 0 B CHR-ROM):
+  * Bytes     0 ..    15 : iNES 1.0 header (Mapper 0 NROM-128: 16 KB PRG, 8 KB CHR-RAM)
+  * Bytes    16 .. 11368 : PDF 1.7 document, 16-byte whitespace offset absorbers,
+                           Flate-compressed fused-carry [lo, hi] 16-bit-limb 3-block
+                           SHA-256 /FunctionType 4 + 448-segment 7-segment hex decoder,
+                           and 7 cm-multiplexed 64-knot /ShadingType 2 objects hitting
+                           PDF.js's localShadingPatternCache while aligning 4:1 with
+                           Chrome PDFium's 256-entry axial shading LUT
+  * Bytes 13082 .. 15431 : Compact MOS 6502 3-block SHA-256 + 1bpp-to-2bpp CHR-RAM
+                           font unpacker + 2C02 PPU display engine ($F30A..$FC37)
+  * Bytes 15550 .. 16255 : Polyglot-aligned PDF xref, trailer, and `5 0 obj`
                            (/FunctionType 0) stream header with word-aligned 16-byte
-                           vanity nonce at bytes 40,800..40,815
-  * Bytes 40832 .. 40931 : 100-byte raw /FunctionType 0 sample stream encoding the
-                           256-bit Merkle-Damgard SHA-256 midstate of bytes 0..40,831
-                           (mapped simultaneously into NES CHR-ROM at PPU $1F70..$1FD3)
-  * Bytes 40932 .. 40975 : 44-byte constant PDF stream footer (`endstream`, `startxref`,
-                           `%%EOF`) completing the final 3 SHA-256 compression blocks
+                           vanity nonce at bytes 16,224..16,239 (W[8..11] of Block 253)
+  * Bytes 16256 .. 16355 : 100-byte raw /FunctionType 0 sample stream encoding the
+                           256-bit Merkle-Damgard SHA-256 midstate of bytes 0..16,255
+                           (mapped simultaneously into CPU PRG-ROM at $FF70..$FFD3)
+  * Bytes 16356 .. 16399 : 44-byte constant PDF stream footer (`endstream endobj`,
+                           `startxref`, `%%EOF`) + 6-byte 6502 hardware vectors at
+                           $FFFA..$FFFF (NMI=$F30A, RESET=$F330, IRQ=$F325)
 """
 import hashlib
 import os
@@ -30,6 +32,8 @@ import shutil
 import struct
 import sys
 import zlib
+
+DEFAULT_NONCE = b"MBDJOABAAAAAAABA"
 
 K_SHA256 = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -42,33 +46,41 @@ K_SHA256 = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]
 
-# 5x7 monospace lowercase hexadecimal font for PDF vector scanlines ('0'..'9', 'a'..'f')
-HEX_FONT_5X7 = {
-    0x0: ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
-    0x1: ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
-    0x2: ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
-    0x3: ["01110", "10001", "00001", "00110", "00001", "10001", "01110"],
-    0x4: ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
-    0x5: ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
-    0x6: ["00110", "01000", "10000", "11110", "10001", "10001", "01110"],
-    0x7: ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
-    0x8: ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
-    0x9: ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
-    0xa: ["00000", "00000", "01110", "00001", "01111", "10001", "01111"],
-    0xb: ["10000", "10000", "11110", "10001", "10001", "10001", "11110"],
-    0xc: ["00000", "00000", "01110", "10001", "10000", "10001", "01110"],
-    0xd: ["00001", "00001", "01111", "10001", "10001", "10001", "01111"],
-    0xe: ["00000", "00000", "01110", "10001", "11111", "10000", "01110"],
-    0xf: ["00110", "01001", "01000", "11100", "01000", "01000", "01000"],
-}
+# Standard unambiguous 7-segment hex masks (bit 0=a top, 1=b, 2=c, 3=d, 4=e, 5=f, 6=g mid)
+SEG7_HEX = [
+    0b0111111,  # 0: a b c d e f
+    0b0000110,  # 1: b c
+    0b1011011,  # 2: a b d e g
+    0b1001111,  # 3: a b c d g
+    0b1100110,  # 4: b c f g
+    0b1101101,  # 5: a c d f g
+    0b1111101,  # 6: a c d e f g
+    0b0000111,  # 7: a b c
+    0b1111111,  # 8: a b c d e f g
+    0b1101111,  # 9: a b c d f g
+    0b1110111,  # A: a b c e f g
+    0b1111100,  # b: c d e f g
+    0b0111001,  # C: a d e f
+    0b1011110,  # d: b c d e g
+    0b1111001,  # E: a d e f g
+    0b1110001,  # F: a e f g
+]
 
-# PDF scanline geometry constants (shared with verify_hashquine.py)
-PDF_COL_W  = 1.34
-PDF_ROW_H  = 2.05
-PDF_X_BASE = 38.0
-PDF_Q_W    = 128 * PDF_COL_W  # 171.52 pt per 16-char quarter (4 quarters = 686.08 pt)
-PDF_TOP_Y  = 95.0
-PDF_DOMAIN_EPS = 0.000005
+# PDF 7-segment page geometry constants (shared with verify_hashquine.py)
+PDF_PAGE_W   = 760.0
+PDF_PAGE_H   = 220.0
+PDF_X_STRIP0 = 28.0
+PDF_PITCH_X  = 22.0
+PDF_ROW_BY   = (104.0, 56.0)
+PDF_SEG_OFFSETS = (
+    (11.0, 28.5),  # seg 0 (a: top horiz)
+    (17.5, 21.5),  # seg 1 (b: upper-right vert)
+    (17.5,  7.5),  # seg 2 (c: lower-right vert)
+    (11.0,  0.5),  # seg 3 (d: bottom horiz)
+    ( 4.5,  7.5),  # seg 4 (e: lower-left vert)
+    ( 4.5, 21.5),  # seg 5 (f: upper-left vert)
+    (11.0, 14.5),  # seg 6 (g: middle horiz)
+)
 
 
 # =============================================================================
@@ -105,10 +117,6 @@ def sha256_midstate(data_64n: bytes) -> list[int]:
 
 
 def h_to_s24(h_words: list[int]) -> list[int]:
-    """
-    Split each 32-bit midstate word into (11, 11, 10)-bit chunks left-shifted by (5, 5, 6)
-    into 16-bit big-endian samples (32x/64x guard band for 16.16 fixed-point colorants).
-    """
     s = []
     for w in h_words:
         c0 = (w >> 21) & 0x7FF
@@ -124,257 +132,250 @@ def pack_samples_100b(h_words: list[int]) -> bytes:
 
 
 # =============================================================================
-# 2. PDF /FunctionType 4 Compiler (16-Bit Limbs, 3 SHA-256 Blocks, 6-Stage Early Exit)
+# 2. Fused-Carry Wasm-Compilable [lo, hi] 16-Bit-Limb /FunctionType 4 Compiler
+#    - Word layout on PS stack: [..., word_lo, word_hi] (word_hi on top)
+#    - Fuses 4-term and 5-term 32-bit additions (max limb sum 5*65535 = 327,675
+#      < 2^19 << 2^24, 100% exact in PDFium float32, GS/Poppler int32, PDF.js)
+#      into a single carry propagation per round / schedule step
+#    - Zero dynamic `index`, `copy`, or `roll` operands (WasmCompiler-ready)
+#    - Zero `bitshift` and zero `exp` (compatible with PDF.js v3..v6+)
 # =============================================================================
 
-def ps_add32() -> str:
-    return "3 -1 roll add dup -16 bitshift 4 2 roll add add 65535 and exch 65535 and"
+def ps_add32_top() -> str:
+    return "exch 4 -1 roll add dup 65535 and 4 1 roll 65536 idiv add add 65535 and"
 
-def ps_xor32() -> str:
-    return "3 -1 roll xor 3 1 roll xor exch"
-
-def ps_rotr32(k: int) -> str:
-    ops = []
-    if k >= 16:
-        ops.append("exch")
-        k -= 16
-    if k == 0:
-        return " ".join(ops)
-    m = (1 << k) - 1
-    shr, shl = -k, 16 - k
-    ops.append(
-        f"2 copy {m} and {shl} bitshift exch {shr} bitshift or "
-        f"3 1 roll {shr} bitshift exch {m} and {shl} bitshift or"
-    )
-    return " ".join(ops)
-
-def ps_shr32(k: int) -> str:
-    m = (1 << k) - 1
-    shr, shl = -k, 16 - k
-    return f"{shr} bitshift exch dup {shr} bitshift 3 1 roll {m} and {shl} bitshift or"
-
-def ps_s0() -> str:
-    return f"2 copy {ps_rotr32(7)} 4 2 roll 2 copy {ps_rotr32(18)} 6 -2 roll {ps_xor32()} 4 2 roll {ps_shr32(3)} {ps_xor32()}"
-
-def ps_s1() -> str:
-    return f"2 copy {ps_rotr32(17)} 4 2 roll 2 copy {ps_rotr32(19)} 6 -2 roll {ps_xor32()} 4 2 roll {ps_shr32(10)} {ps_xor32()}"
-
-def ps_S0() -> str:
-    return f"2 copy {ps_rotr32(2)} 4 2 roll 2 copy {ps_rotr32(13)} 6 -2 roll {ps_xor32()} 4 2 roll {ps_rotr32(22)} {ps_xor32()}"
-
-def ps_S1() -> str:
-    return f"2 copy {ps_rotr32(6)} 4 2 roll 2 copy {ps_rotr32(11)} 6 -2 roll {ps_xor32()} 4 2 roll {ps_rotr32(25)} {ps_xor32()}"
-
-def ps_ch16() -> str:
-    return "dup 3 1 roll xor 3 -1 roll and xor"
-
-def ps_ch32() -> str:
-    return f"6 -1 roll 5 -1 roll 4 -1 roll {ps_ch16()} 4 1 roll {ps_ch16()}"
-
-def ps_maj16() -> str:
-    return "3 1 roll 2 copy and 4 1 roll xor and or"
-
-def ps_maj32() -> str:
-    return f"6 -1 roll 5 -1 roll 4 -1 roll {ps_maj16()} 4 1 roll {ps_maj16()}"
-
-def ps_get_word(w_depth: int) -> str:
+def ps_get_word_lh(w_depth: int) -> str:
     idx = 2 * w_depth + 1
     return f"{idx} index {idx} index"
 
-def emit_round_wt_top(kt: int) -> str:
-    kh, kl = (kt >> 16) & 0xFFFF, kt & 0xFFFF
-    return " ".join([
-        f"{kh} {kl} {ps_add32()}",
-        ps_add32(),
-        f"{ps_get_word(3)} {ps_S1()} {ps_add32()}",
-        f"{ps_get_word(3)} {ps_get_word(3)} {ps_get_word(3)} {ps_ch32()} {ps_add32()}",
-        f"{ps_get_word(7)} {ps_S0()}",
-        f"{ps_get_word(8)} {ps_get_word(8)} {ps_get_word(8)} {ps_maj32()} {ps_add32()}",
-        f"{ps_get_word(1)} {ps_add32()}",
-        "18 2 roll",
-        f"10 -2 roll {ps_add32()}",
-        "8 2 roll",
-    ])
+def rot_1limb(d_shr: int, d_mask: int, r: int) -> str:
+    return f"{d_shr} index {1 << r} idiv {d_mask + 1} index {(1 << r) - 1} and {1 << (16 - r)} mul or"
 
-def split_dynamic_block() -> tuple[str, str, str]:
-    """
-    Split a 64-round dynamic SHA-256 block into two 32-round halves so every
-    conditional branch stays well under Ghostscript's 65,535-byte Type 4 jump offset.
-    """
-    h1 = [" ".join(ps_get_word(23) for _ in range(8))]
-    h2 = []
-    for grp in range(8):
-        r_ops = []
-        for t in range(grp * 8, (grp + 1) * 8):
-            if t < 16:
-                r_ops.append(f"{ps_get_word(23 - t)} {emit_round_wt_top(K_SHA256[t])}")
-            else:
-                r_ops.append(" ".join([
-                    ps_get_word(23),
-                    f"{ps_get_word(23)} {ps_s0()} {ps_add32()}",
-                    f"{ps_get_word(15)} {ps_add32()}",
-                    f"{ps_get_word(10)} {ps_s1()} {ps_add32()}",
-                    "2 copy 20 2 roll 52 -2 roll pop pop",
-                    emit_round_wt_top(K_SHA256[t]),
-                ]))
-        if grp < 4:
-            h1.append(" ".join(r_ops))
+def sigma_lo(w_depth: int, extra: int, terms: list[tuple[str, int]]) -> str:
+    dh = 2 * w_depth + extra
+    dl = 2 * w_depth + 1 + extra
+    ops = []
+    for i, (kind, k) in enumerate(terms):
+        ch = dh + (1 if i > 0 else 0)
+        cl = dl + (1 if i > 0 else 0)
+        if kind == "rot":
+            ops.append(rot_1limb(cl, ch, k) if k < 16 else rot_1limb(ch, cl, k - 16))
         else:
-            h2.append(" ".join(r_ops))
+            ops.append(rot_1limb(cl, ch, k))
+        if i > 0:
+            ops.append("xor")
+    return " ".join(ops)
+
+def sigma_hi(w_depth: int, extra: int, terms: list[tuple[str, int]]) -> str:
+    dh = 2 * w_depth + extra
+    dl = 2 * w_depth + 1 + extra
+    ops = []
+    for i, (kind, k) in enumerate(terms):
+        ch = dh + (1 if i > 0 else 0)
+        cl = dl + (1 if i > 0 else 0)
+        if kind == "rot":
+            ops.append(rot_1limb(ch, cl, k) if k < 16 else rot_1limb(cl, ch, k - 16))
+        else:
+            ops.append(f"{ch} index {1 << k} idiv")
+        if i > 0:
+            ops.append("xor")
+    return " ".join(ops)
+
+def ch_limb(de: int, df: int, dg: int) -> str:
+    return f"{dg} index dup {df + 2} index xor {de + 2} index and xor"
+
+def maj_limb(da: int, db: int, dc: int) -> str:
+    return f"{da} index {db + 1} index and {da + 1} index {db + 2} index xor {dc + 2} index and or"
+
+S1_TERMS = [("rot", 6),  ("rot", 11), ("rot", 25)]
+S0_TERMS = [("rot", 2),  ("rot", 13), ("rot", 22)]
+s0_TERMS = [("rot", 7),  ("rot", 18), ("shr", 3)]
+s1_TERMS = [("rot", 17), ("rot", 19), ("shr", 10)]
+
+ROUND_A_AND_SHIFT = " ".join([
+    "1 index",
+    sigma_lo(7, 1, S0_TERMS), "add",
+    maj_limb(15 + 1, 13 + 1, 11 + 1), "add",
+    "dup 65535 and exch 65536 idiv",
+    "2 index add",
+    sigma_hi(7, 2, S0_TERMS), "add",
+    maj_limb(14 + 2, 12 + 2, 10 + 2), "add",
+    "65535 and",
+    "18 2 roll 10 -2 roll",
+    ps_add32_top(),
+    "8 2 roll",
+])
+
+def emit_round_const_kw(kw: int) -> str:
+    kw_lo = kw & 0xFFFF
+    kw_hi = (kw >> 16) & 0xFFFF
+    lo_add = f"{kw_lo} add" if kw_lo else ""
+    hi_add = f"{kw_hi} add" if kw_hi else ""
+    t1_ops = " ".join(x for x in [
+        "exch", lo_add,
+        sigma_lo(2, 2, S1_TERMS), "add",
+        ch_limb(5 + 2, 3 + 2, 1 + 2), "add",
+        "dup 65535 and 3 1 roll 65536 idiv add",
+        hi_add,
+        sigma_hi(2, 2, S1_TERMS), "add",
+        ch_limb(4 + 2, 2 + 2, 0 + 2), "add",
+        "65535 and",
+    ] if x)
+    return f"{t1_ops} {ROUND_A_AND_SHIFT}"
+
+def emit_round_wt_on_top(kt: int) -> str:
+    kt_lo = kt & 0xFFFF
+    kt_hi = (kt >> 16) & 0xFFFF
+    lo_add = f"{kt_lo} add" if kt_lo else ""
+    hi_add = f"{kt_hi} add" if kt_hi else ""
+    t1_ops = " ".join(x for x in [
+        "exch 4 -1 roll add", lo_add,
+        sigma_lo(2, 3, S1_TERMS), "add",
+        ch_limb(5 + 3, 3 + 3, 1 + 3), "add",
+        "dup 65535 and 4 1 roll 65536 idiv add add",
+        hi_add,
+        sigma_hi(2, 2, S1_TERMS), "add",
+        ch_limb(4 + 2, 2 + 2, 0 + 2), "add",
+        "65535 and",
+    ] if x)
+    return f"{t1_ops} {ROUND_A_AND_SHIFT}"
+
+def split_dyn_lh_32() -> tuple[str, str, str]:
+    h1 = [" ".join(ps_get_word_lh(23) for _ in range(8))]
+    h2 = []
+    sched_step = " ".join([
+        f"{2*23 + 1} index {2*14 + 1 + 1} index add",
+        sigma_lo(22, 1, s0_TERMS), "add",
+        sigma_lo(9,  1, s1_TERMS), "add",
+        "dup 65535 and exch 65536 idiv",
+        f"{2*23 + 2} index add {2*14 + 2} index add",
+        sigma_hi(22, 2, s0_TERMS), "add",
+        sigma_hi(9,  2, s1_TERMS), "add",
+        "65535 and",
+        "2 copy 20 2 roll 52 -2 roll pop pop",
+    ])
+    for t in range(64):
+        if t < 16:
+            op = f"{ps_get_word_lh(23 - t)} {emit_round_wt_on_top(K_SHA256[t])}"
+        else:
+            op = f"{sched_step} {emit_round_wt_on_top(K_SHA256[t])}"
+        (h1 if t < 32 else h2).append(op)
     pop_w = "48 16 roll " + ("pop " * 32)
-    add_h = " ".join(f"{32 - 2*k} -2 roll 18 -2 roll {ps_add32()}" for k in range(8))
+    add_h = " ".join(f"{32 - 2*k} -2 roll 18 -2 roll {ps_add32_top()}" for k in range(8))
     return " ".join(h1), " ".join(h2), f"{pop_w} {add_h}"
 
-def split_const_block(block_64b: bytes) -> tuple[str, str]:
+def split_const_lh_32(block_64b: bytes) -> tuple[str, str]:
     w = list(struct.unpack(">16I", block_64b))
     for t in range(16, 64):
         s0 = (((w[t - 15] >> 7) | (w[t - 15] << 25)) ^ ((w[t - 15] >> 18) | (w[t - 15] << 14)) ^ (w[t - 15] >> 3)) & 0xFFFFFFFF
         s1 = (((w[t - 2] >> 17) | (w[t - 2] << 15)) ^ ((w[t - 2] >> 19) | (w[t - 2] << 13)) ^ (w[t - 2] >> 10)) & 0xFFFFFFFF
         w.append((w[t - 16] + s0 + w[t - 7] + s1) & 0xFFFFFFFF)
-    h1 = [" ".join(ps_get_word(7) for _ in range(8))]
+    h1 = [" ".join(ps_get_word_lh(7) for _ in range(8))]
     h2 = []
-    for grp in range(8):
-        r_ops = []
-        for t in range(grp * 8, (grp + 1) * 8):
-            kw = (K_SHA256[t] + w[t]) & 0xFFFFFFFF
-            kwh, kwl = (kw >> 16) & 0xFFFF, kw & 0xFFFF
-            r_ops.append(" ".join([
-                f"{kwh} {kwl}",
-                ps_add32(),
-                f"{ps_get_word(3)} {ps_S1()} {ps_add32()}",
-                f"{ps_get_word(3)} {ps_get_word(3)} {ps_get_word(3)} {ps_ch32()} {ps_add32()}",
-                f"{ps_get_word(7)} {ps_S0()}",
-                f"{ps_get_word(8)} {ps_get_word(8)} {ps_get_word(8)} {ps_maj32()} {ps_add32()}",
-                f"{ps_get_word(1)} {ps_add32()}",
-                "18 2 roll",
-                f"10 -2 roll {ps_add32()}",
-                "8 2 roll",
-            ]))
-        if grp < 4:
-            h1.append(" ".join(r_ops))
-        else:
-            h2.append(" ".join(r_ops))
-    add_h = " ".join(f"{32 - 2*k} -2 roll 18 -2 roll {ps_add32()}" for k in range(8))
+    for t in range(64):
+        kw = (K_SHA256[t] + w[t]) & 0xFFFFFFFF
+        (h1 if t < 32 else h2).append(emit_round_const_kw(kw))
+    add_h = " ".join(f"{32 - 2*k} -2 roll 18 -2 roll {ps_add32_top()}" for k in range(8))
     h2.append(add_h)
     return " ".join(h1), " ".join(h2)
 
-def compile_3block_28strip_ps(tail_44b: bytes) -> str:
-    """
-    Compile the 3-block SHA-256 + 28x128-column scanline renderer into a 6-stage
-    PDF /FunctionType 4 program:
-      * 28 strips (7 rows x 4 quarters of 16 chars), 128 sub-columns per strip
-        (5 glyph columns + 3 spacer columns per char = 3,584 sub-columns total).
-      * 128 sub-columns per strip divides Chrome PDFium's 256-step axial LUT by 2
-        (exact 2 LUT samples per sub-column, zero aliasing).
-      * Spacer sub-columns (col >= 5, 37.5% of all samples) short-circuit via a
-        top-of-stack boolean monad without running any SHA-256 rounds.
-      * Multi-scale continuous triangle-wave paper tint triggers Ghostscript
-        adaptive subdivision down to 1-column resolution while remaining smooth.
-    """
+def compile_3block_448seg_ps(tail_44b: bytes) -> str:
     assert len(tail_44b) == 44
     conv = []
     for k in range(23, -1, -1):
         if (k % 3) == 2:
-            conv.append("1023.984375 mul 0.5 add cvi 6 bitshift 25 1 roll")
+            conv.append("1023.984375 mul 0.5 add cvi 64 mul 25 1 roll")
         else:
-            conv.append("2047.96875 mul 0.5 add cvi 5 bitshift 25 1 roll")
-    # Fixed-point x10 = clamp(int(t * 3584 * 1024), 0, 3670015), where idx = x10 >> 10:
-    conv.append("3670016 mul cvi dup 3670015 gt { pop 3670015 } if 25 1 roll")
+            conv.append("2047.96875 mul 0.5 add cvi 32 mul 25 1 roll")
+    conv.append("449 mul 0.5 add cvi 25 1 roll")
 
-    build_638 = []
+    build_254 = []
     pushed = 0
     def get_s(j: int, extra: int = 0) -> str:
         return f"{23 - j + pushed + extra} index"
-
     for i in range(8):
-        build_638.append(f"{get_s(3*i, 0)} {get_s(3*i+1, 1)} -11 bitshift or")
-        pushed += 1
-        build_638.append(f"{get_s(3*i+1, 0)} 2016 and 5 bitshift {get_s(3*i+2, 1)} -6 bitshift or")
-        pushed += 1
+        build_254.append(f"{get_s(3*i+1, 0)} 2016 and 32 mul {get_s(3*i+2, 1)} 64 idiv or"); pushed += 1
+        build_254.append(f"{get_s(3*i, 0)} {get_s(3*i+1, 1)} 2048 idiv or"); pushed += 1
+    w254_halves = [None] + list(range(24)) + ["FFFF"] + list(range(6))
+    for w_idx in range(16):
+        for item in (w254_halves[2 * w_idx + 1], w254_halves[2 * w_idx]):
+            if item is None: build_254.append("0")
+            elif item == "FFFF": build_254.append("65535")
+            else: build_254.append(get_s(item))
+            pushed += 1
+    build_254.append("72 48 roll " + ("pop " * 24))
 
-    for item in ([None] + list(range(24)) + ["FFFF"] + list(range(6))):
-        if item is None:
-            build_638.append("0")
-        elif item == "FFFF":
-            build_638.append("65535")
-        else:
-            build_638.append(get_s(item))
-        pushed += 1
-    build_638.append("72 48 roll " + ("pop " * 24))
-
-    dyn_h1, dyn_h2, dyn_tail = split_dynamic_block()
+    dyn_h1, dyn_h2, dyn_tail = split_dyn_lh_32()
     pop_w = "48 16 roll " + ("pop " * 32)
     extract_s6_23 = []
     p2 = 0
     for i in range(2, 8):
-        extract_s6_23.append(f"{31 - 2*i + p2} index 65504 and")
-        p2 += 1
-        extract_s6_23.append(f"{31 - 2*i + p2} index 31 and 11 bitshift {30 - 2*i + p2 + 1} index -10 bitshift 5 bitshift or")
-        p2 += 1
-        extract_s6_23.append(f"{30 - 2*i + p2} index 1023 and 6 bitshift")
-        p2 += 1
-    add_h = " ".join(f"{32 - 2*k} -2 roll 18 -2 roll {ps_add32()}" for k in range(8))
-    const_14_limbs = " ".join(str(x) for x in struct.unpack(">14H", tail_44b[0:28]))
-    b638_to_639 = " ".join([pop_w, " ".join(extract_s6_23), "50 18 roll", add_h, "34 16 roll", const_14_limbs])
+        extract_s6_23.append(f"{30 - 2*i + p2} index 65504 and"); p2 += 1
+        extract_s6_23.append(f"{30 - 2*i + p2} index 31 and 2048 mul {31 - 2*i + p2 + 1} index 1024 idiv 32 mul or"); p2 += 1
+        extract_s6_23.append(f"{31 - 2*i + p2} index 1023 and 64 mul"); p2 += 1
+    swap_9_pairs = " ".join(["18 -2 roll exch"] * 9)
+    raw_14 = struct.unpack(">14H", tail_44b[0:28])
+    const_14_lh = []
+    for k in range(0, 14, 2):
+        const_14_lh.extend([str(raw_14[k + 1]), str(raw_14[k])])
+    add_h = " ".join(f"{32 - 2*k} -2 roll 18 -2 roll {ps_add32_top()}" for k in range(8))
+    b254_to_255 = " ".join([pop_w, " ".join(extract_s6_23), swap_9_pairs, "50 18 roll", add_h, "34 16 roll", " ".join(const_14_lh)])
 
-    blk640 = tail_44b[28:44] + b"\x80" + (b"\x00" * 39) + struct.pack(">Q", 40976 * 8)
-    c640_h1, c640_h2 = split_const_block(blk640)
+    blk256 = tail_44b[28:44] + b"\x80" + (b"\x00" * 39) + struct.pack(">Q", 16400 * 8)
+    c256_h1, c256_h2 = split_const_lh_32(blk256)
 
-    # Continuous period-(2, 4, 1) fixed-point triangle-wave on BOTH paper and ink
-    # matched to the 32-knot (4-column) /FunctionType 3 stitching grid so Ghostscript
-    # subdivides every 4-column knot -> 2-column -> 1-column with zero collinear skips.
-    tri_wave = (
-        "dup 2047 and 1024 sub abs 0.000039 mul "
-        "exch dup 4095 and 2048 sub abs 0.0000195 mul "
-        "exch 1023 and 512 sub abs 0.000070 mul"
-    )
-    tri_paper = f"{tri_wave} 3 -1 roll 0.936 add 3 -1 roll 0.946 add 3 -1 roll 0.958 add"
-    tri_ink   = f"{tri_wave} 3 -1 roll 0.040 add 3 -1 roll 0.060 add 3 -1 roll 0.110 add"
+    def limb_depth(be_limb: int) -> int:
+        w = be_limb // 2
+        return (16 - 2 * w) if (be_limb % 2 == 0) else (17 - 2 * w)
 
-    top3_map = {d: int("".join(HEX_FONT_5X7[d])[:15], 2) for d in range(16)}
-    bot4_map = {d: int("".join(HEX_FONT_5X7[d])[15:], 2) for d in range(16)}
-    def build_digit_tree(lo_d: int, hi_d: int) -> str:
-        if lo_d == hi_d:
-            t3, b4 = top3_map[lo_d], bot4_map[lo_d]
-            return f"pop dup 15 lt {{ 14 exch sub neg {t3} exch bitshift 1 and }} {{ 34 exch sub neg {b4} exch bitshift 1 and }} ifelse"
-        mid = (lo_d + hi_d) // 2
-        return f"dup {mid + 1} lt {{ {build_digit_tree(lo_d, mid)} }} {{ {build_digit_tree(mid + 1, hi_d)} }} ifelse"
+    def limb_tree(lo: int, hi: int) -> str:
+        if lo == hi:
+            return f"pop {limb_depth(lo)} index"
+        mid = (lo + hi) // 2
+        return f"dup {mid + 1} lt {{ {limb_tree(lo, mid)} }} {{ {limb_tree(mid + 1, hi)} }} ifelse"
 
-    decode_coord = (
-        "-10 bitshift "
-        "dup -7 bitshift dup -2 bitshift 5 mul "
-        "2 index 7 and add "
-        "exch 3 and 4 bitshift "
-        "2 index 127 and -3 bitshift add "
-        "3 -1 roll pop"
+    seg_to_pow2 = (
+        "dup 3 lt { dup 1 lt { pop 1 } { 1 eq { 2 } { 4 } ifelse } ifelse } "
+        "{ dup 5 lt { 3 eq { 8 } { 16 } ifelse } { 5 eq { 32 } { 64 } ifelse } ifelse } ifelse"
     )
 
-    glyph_branch = " ".join([
-        "16 index",
-        decode_coord,
-        "dup -2 bitshift 15 exch sub 2 add index",
-        "exch 3 and 3 exch sub -4 mul bitshift 15 and",
-        "19 3 roll " + ("pop " * 16),
-        build_digit_tree(0, 15),
-        f"1 eq {{ {tri_ink} }} {{ {tri_paper} }} ifelse",
+    def seg_tree(lo: int, hi: int) -> str:
+        if lo == hi:
+            return f"pop {SEG7_HEX[lo]} exch idiv 1 and"
+        mid = (lo + hi) // 2
+        return f"dup {mid + 1} lt {{ {seg_tree(lo, mid)} }} {{ {seg_tree(mid + 1, hi)} }} ifelse"
+
+    nib_extract = (
+        "exch 3 and dup 2 lt { 0 eq { 4096 idiv } { 256 idiv } ifelse } "
+        "{ 2 eq { 16 idiv } { 0 add } ifelse } ifelse 15 and"
+    )
+
+    epilogue = " ".join([
+        "16 index 1 sub dup 7 mod",
+        seg_to_pow2,
+        "exch 7 idiv",
+        "dup 4 idiv",
+        limb_tree(0, 15),
+        nib_extract,
+        "19 2 roll " + ("pop " * 17),
+        seg_tree(0, 15),
+        "1 eq { 0.06 0.09 0.16 } { 0.925 0.938 0.968 } ifelse",
     ])
 
-    stages = [
-        "true { " + " ".join(conv) + " } if",
-        f"24 index -10 bitshift 7 and 5 ge {{ {'pop '*24} false }} {{ {' '.join(build_638)} {dyn_h1} true }} ifelse",
-        f"{{ {dyn_h2} {b638_to_639} true }} {{ false }} ifelse",
-        f"{{ {dyn_h1} true }} {{ false }} ifelse",
-        f"{{ {dyn_h2} {dyn_tail} true }} {{ false }} ifelse",
-        f"{{ {c640_h1} true }} {{ false }} ifelse",
-        f"{{ {c640_h2} {glyph_branch} }} {{ {tri_paper} }} ifelse",
-    ]
-    for si, st in enumerate(stages):
-        assert len(st) < 95000, f"Stage {si} exceeds Ghostscript 16-bit jump budget: {len(st)}"
-    return "{ " + " ".join(stages) + " }"
+    # 6-stage balanced early-exit (`slot == 0` skips all 192 SHA-256 rounds in 6 branches,
+    # while keeping every jump < 33 KB for Ghostscript's 16-bit Type 4 jump offset):
+    z65 = "0 " * 65
+    st1 = f"24 index 449 mul 0.5 lt {{ {'pop '*25} {z65} }} {{ {' '.join(conv)} {' '.join(build_254)} {dyn_h1} }} ifelse"
+    st2 = f"64 index 0 eq {{ {'pop '*16} }} {{ {dyn_h2} {b254_to_255} }} ifelse"
+    st3 = f"48 index 0 eq {{ {'0 '*16} }} {{ {dyn_h1} }} ifelse"
+    st4 = f"64 index 0 eq {{ {'pop '*48} }} {{ {dyn_h2} {dyn_tail} }} ifelse"
+    st5 = f"16 index 0 eq {{ {'0 '*16} }} {{ {c256_h1} }} ifelse"
+    st6 = f"32 index 0 eq {{ {'pop '*33} 0.955 0.965 0.988 }} {{ {c256_h2} {epilogue} }} ifelse"
+    return "{ " + " ".join((st1, st2, st3, st4, st5, st6)) + " }"
 
 
 # =============================================================================
-# 3. MOS 6502 Assembler, NES 3-Block SHA-256 Engine ($E000..$FFFF) & 2bpp CHR Font
+# 3. MOS 6502 Assembler & Compact NROM-128 + CHR-RAM Engine ($F30A..$FC37)
 # =============================================================================
 
 OPCODES_6502 = {
@@ -409,7 +410,7 @@ OPCODES_6502 = {
 }
 
 class Asm6502:
-    def __init__(self, org: int = 0xE000):
+    def __init__(self, org: int = 0xF30A):
         self.org = org
         self.items = []
 
@@ -475,9 +476,6 @@ FONT_GLYPHS_8X8 = {
     0x07: [0x10,0x10,0x10,0xF0,0x00,0x00,0x00,0x00],
     ord(' '): [0,0,0,0,0,0,0,0],
     ord('-'): [0x00,0x00,0x00,0x7E,0x00,0x00,0x00,0x00],
-    ord('.'): [0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x00],
-    ord(':'): [0x00,0x18,0x18,0x00,0x18,0x18,0x00,0x00],
-    ord('/'): [0x02,0x04,0x08,0x10,0x20,0x40,0x00,0x00],
     ord('$'): [0x10,0x3E,0x50,0x3C,0x12,0x7C,0x10,0x00],
     ord('+'): [0x00,0x10,0x10,0x7C,0x10,0x10,0x00,0x00],
     ord('0'): [0x3C,0x66,0x6E,0x76,0x66,0x66,0x3C,0x00],
@@ -527,41 +525,32 @@ FONT_GLYPHS_8X8 = {
     ord('Y'): [0x66,0x66,0x66,0x3C,0x18,0x18,0x18,0x00],
 }
 
-def build_chr_font_2kb() -> bytes:
-    chr_buf = bytearray(2048)
-    for code, rows in FONT_GLYPHS_8X8.items():
-        base = code * 16
-        for y in range(8):
-            fg = rows[y]
-            prev = rows[y - 1] if y > 0 else 0
-            sh = ((fg >> 1) | (prev >> 1)) & (~fg) & 0xFF
-            chr_buf[base + y]     = fg
-            chr_buf[base + 8 + y] = fg | sh
-    return bytes(chr_buf)
 
-def build_nes_prg_f000() -> bytes:
-    a = Asm6502(org=0xF000)
+def build_nes_prg_f30a() -> bytes:
+    a = Asm6502(org=0xF30A)
     H_ZP = 0x00
     ST_A, ST_B, ST_C, ST_D = 0x20, 0x24, 0x28, 0x2C
     ST_E, ST_F, ST_G, ST_H = 0x30, 0x34, 0x38, 0x3C
     T1, T2, R0, R1, R2     = 0x40, 0x44, 0x48, 0x4C, 0x50
     BPTR, BCNT, RND, TMPB  = 0x54, 0x56, 0x57, 0x58
+    SHCNT, PREV_ROW        = 0x59, 0x5A
     W_B0, W_B1, W_B2, W_B3 = 0x0200, 0x0240, 0x0280, 0x02C0
     TAIL_BUF, HEX_OUT      = 0x0300, 0x0500
 
-    def copy32_zp(dst, src):
-        for i in range(4):
-            a.op("LDA", "ZP", src + i); a.op("STA", "ZP", dst + i)
+    # $F30A: NMI handler
+    a.label("nmi")
+    a.op("PHA")
+    a.op("BIT", "ABS", 0x2002)
+    a.op("LDA", "IMM", 0x00); a.op("STA", "ABS", 0x2005); a.op("STA", "ABS", 0x2005)
+    a.op("PLA"); a.op("RTI")
+    a.db(b"\xEA" * (0xF325 - (0xF30A + 14)))
 
-    def add32_zp(dst, src):
-        a.op("CLC")
-        for i in (3, 2, 1, 0):
-            a.op("LDA", "ZP", dst + i); a.op("ADC", "ZP", src + i); a.op("STA", "ZP", dst + i)
+    # $F325: IRQ handler
+    a.label("irq")
+    a.op("RTI")
+    a.db(b"\xEA" * (0xF330 - 0xF326))
 
-    def xor32_zp(dst, src):
-        for i in range(4):
-            a.op("LDA", "ZP", dst + i); a.op("EOR", "ZP", src + i); a.op("STA", "ZP", dst + i)
-
+    # $F330: RESET entry
     a.label("reset")
     a.op("SEI"); a.op("CLD")
     a.op("LDX", "IMM", 0x40); a.op("STX", "ABS", 0x4017)
@@ -571,7 +560,7 @@ def build_nes_prg_f000() -> bytes:
 
     a.op("TXA")
     a.label("clr_ram")
-    for page in range(0x0000, 0x0800, 0x0100):
+    for page in range(0x0000, 0x0600, 0x0100):
         a.op("STA", "ABSX", page)
     a.op("INX"); a.op("BNE", "REL", "clr_ram")
 
@@ -579,28 +568,53 @@ def build_nes_prg_f000() -> bytes:
     a.label("vb1"); a.op("BIT", "ABS", 0x2002); a.op("BPL", "REL", "vb1")
     a.label("vb2"); a.op("BIT", "ABS", 0x2002); a.op("BPL", "REL", "vb2")
 
-    # Read 144 tail bytes from CHR-ROM $1F70..$1FFF (file bytes 40,832..40,975) via PPU $2007
+    # 1. Clear 2 KB CHR-RAM ($0000..$07FF) and unpack 1bpp font to 2bpp with drop shadow
     a.op("BIT", "ABS", 0x2002)
-    a.op("LDA", "IMM", 0x1F); a.op("STA", "ABS", 0x2006)
-    a.op("LDA", "IMM", 0x70); a.op("STA", "ABS", 0x2006)
-    a.op("LDA", "ABS", 0x2007) # prime 1-byte PPU read buffer
+    a.op("LDA", "IMM", 0x00); a.op("STA", "ABS", 0x2006); a.op("STA", "ABS", 0x2006)
+    a.op("LDY", "IMM", 8); a.op("LDX", "IMM", 0)
+    a.label("clr_chr")
+    a.op("STA", "ABS", 0x2007); a.op("INX"); a.op("BNE", "REL", "clr_chr")
+    a.op("DEY"); a.op("BNE", "REL", "clr_chr")
 
+    a.op("LDA", "IMM", "<font_tbl"); a.op("STA", "ZP", BPTR)
+    a.op("LDA", "IMM", ">font_tbl"); a.op("STA", "ZP", BPTR + 1)
+    a.label("font_next")
+    a.op("LDY", "IMM", 0); a.op("LDA", "INDY", BPTR); a.op("BEQ", "REL", "font_done")
+    a.op("TAX")
+    a.op("LSR"); a.op("LSR"); a.op("LSR"); a.op("LSR"); a.op("STA", "ABS", 0x2006)
+    a.op("TXA"); a.op("ASL"); a.op("ASL"); a.op("ASL"); a.op("ASL"); a.op("STA", "ABS", 0x2006)
+    a.op("LDY", "IMM", 1)
+    a.label("font_p0")
+    a.op("LDA", "INDY", BPTR); a.op("STA", "ABS", 0x2007)
+    a.op("INY"); a.op("CPY", "IMM", 9); a.op("BNE", "REL", "font_p0")
+    a.op("LDA", "IMM", 0); a.op("STA", "ZP", PREV_ROW)
+    a.op("LDY", "IMM", 1)
+    a.label("font_p1")
+    a.op("LDA", "INDY", BPTR); a.op("TAX"); a.op("LSR"); a.op("ORA", "INDY", BPTR)
+    a.op("ORA", "ZP", PREV_ROW); a.op("STA", "ABS", 0x2007)
+    a.op("TXA"); a.op("LSR"); a.op("STA", "ZP", PREV_ROW)
+    a.op("INY"); a.op("CPY", "IMM", 9); a.op("BNE", "REL", "font_p1")
+    a.op("LDA", "ZP", BPTR); a.op("CLC"); a.op("ADC", "IMM", 9); a.op("STA", "ZP", BPTR)
+    a.op("BCC", "REL", "font_next"); a.op("INC", "ZP", BPTR + 1); a.op("JMP", "ABS", "font_next")
+    a.label("font_done")
+
+    # 2. Copy 144 tail bytes directly from CPU PRG-ROM $FF70..$FFFF (file bytes 16,256..16,399)
     a.op("LDX", "IMM", 0)
-    a.label("rd_chr_144")
-    a.op("LDA", "ABS", 0x2007); a.op("STA", "ABSX", TAIL_BUF)
-    a.op("INX"); a.op("CPX", "IMM", 144); a.op("BNE", "REL", "rd_chr_144")
+    a.label("cp_tail")
+    a.op("LDA", "ABSX", 0xFF70); a.op("STA", "ABSX", TAIL_BUF)
+    a.op("INX"); a.op("CPX", "IMM", 144); a.op("BNE", "REL", "cp_tail")
 
-    # SHA-256 padding for 40,976 bytes (327,808 bits = 0x00050080) in 3-block buffer ($0300..$03BF)
+    # SHA-256 padding for 16,400 bytes (131,200 bits = 0x00020080) in $0300..$03BF
     a.op("LDA", "IMM", 0x80); a.op("STA", "ABS", 0x0390)
-    a.op("LDA", "IMM", 0x05); a.op("STA", "ABS", 0x03BD)
+    a.op("LDA", "IMM", 0x02); a.op("STA", "ABS", 0x03BD)
     a.op("LDA", "IMM", 0x00); a.op("STA", "ABS", 0x03BE)
     a.op("LDA", "IMM", 0x80); a.op("STA", "ABS", 0x03BF)
 
-    # Unpack 256-bit Merkle-Damgard midstate H[0..7] from $0302..$0331 (s0..s23)
+    # 3. Unpack 256-bit Merkle-Damgard midstate H[0..7] from $0302..$0331
     a.op("LDA", "IMM", 0x02); a.op("STA", "ZP", BPTR)
     a.op("LDA", "IMM", 0x03); a.op("STA", "ZP", BPTR + 1)
     a.op("LDX", "IMM", 0)
-    a.label("unpack_h_loop")
+    a.label("unpack_h")
     a.op("LDY", "IMM", 0); a.op("LDA", "INDY", BPTR); a.op("STA", "ZPX", H_ZP + 0)
     a.op("LDY", "IMM", 2); a.op("LDA", "INDY", BPTR); a.op("LSR"); a.op("LSR"); a.op("LSR")
     a.op("LDY", "IMM", 1); a.op("ORA", "INDY", BPTR); a.op("STA", "ZPX", H_ZP + 1)
@@ -616,13 +630,20 @@ def build_nes_prg_f000() -> bytes:
     a.op("LDY", "IMM", 5); a.op("LDA", "INDY", BPTR)
     for _ in range(6): a.op("LSR")
     a.op("ORA", "ZP", TMPB); a.op("STA", "ZPX", H_ZP + 3)
-
     a.op("CLC"); a.op("LDA", "ZP", BPTR); a.op("ADC", "IMM", 6); a.op("STA", "ZP", BPTR)
     for _ in range(4): a.op("INX")
-    a.op("CPX", "IMM", 32)
-    a.op("BEQ", "REL", "unpack_h_done"); a.op("JMP", "ABS", "unpack_h_loop"); a.label("unpack_h_done")
+    a.op("CPX", "IMM", 32); a.op("BNE", "REL", "unpack_h")
 
-    # Execute final 3 SHA-256 compression blocks ($0300..$03BF)
+    # 4. Subroutine-driven 3-block SHA-256 compression
+    def call_copy32(dst, src):
+        a.op("LDX", "IMM", src); a.op("LDY", "IMM", dst); a.op("JSR", "ABS", "copy32_xy")
+    def call_add32(dst, src):
+        a.op("LDX", "IMM", src); a.op("LDY", "IMM", dst); a.op("JSR", "ABS", "add32_xy")
+    def call_xor32(dst, src):
+        a.op("LDX", "IMM", src); a.op("LDY", "IMM", dst); a.op("JSR", "ABS", "xor32_xy")
+    def call_rotr_n(n):
+        a.op("LDY", "IMM", n); a.op("JSR", "ABS", "rotr_y_r0")
+
     a.op("LDA", "IMM", 0x00); a.op("STA", "ZP", BPTR)
     a.op("LDA", "IMM", 0x03); a.op("STA", "ZP", BPTR + 1)
     a.op("LDA", "IMM", 3);    a.op("STA", "ZP", BCNT)
@@ -640,21 +661,17 @@ def build_nes_prg_f000() -> bytes:
     for idx_b, wb in enumerate((W_B0, W_B1, W_B2, W_B3)):
         a.op("LDA", "ABSX", wb - 15); a.op("STA", "ZP", R0 + idx_b)
     a.op("JSR", "ABS", "calc_s0")
-
     a.op("LDX", "ZP", RND)
     for idx_b, wb in enumerate((W_B0, W_B1, W_B2, W_B3)):
         a.op("LDA", "ABSX", wb - 2); a.op("STA", "ZP", R0 + idx_b)
     a.op("JSR", "ABS", "calc_s1")
-    add32_zp(R1, R2)
-
-    a.op("LDX", "ZP", RND)
-    a.op("CLC")
+    call_add32(R1, R2)
+    a.op("LDX", "ZP", RND); a.op("CLC")
     for idx_b, wb in ((3, W_B3), (2, W_B2), (1, W_B1), (0, W_B0)):
         a.op("LDA", "ZP", R1 + idx_b); a.op("ADC", "ABSX", wb - 16); a.op("STA", "ZP", R1 + idx_b)
     a.op("CLC")
     for idx_b, wb in ((3, W_B3), (2, W_B2), (1, W_B1), (0, W_B0)):
         a.op("LDA", "ZP", R1 + idx_b); a.op("ADC", "ABSX", wb - 7); a.op("STA", "ABSX", wb)
-
     a.op("INX"); a.op("CPX", "IMM", 64)
     a.op("BEQ", "REL", "sched_done"); a.op("JMP", "ABS", "sched_loop"); a.label("sched_done")
 
@@ -665,89 +682,90 @@ def build_nes_prg_f000() -> bytes:
 
     a.op("LDX", "IMM", 0)
     a.label("round_loop")
-    a.op("STX", "ZP", RND)
-    a.op("CLC")
+    a.op("STX", "ZP", RND); a.op("CLC")
     for idx_b, kb in ((3, "K_B3"), (2, "K_B2"), (1, "K_B1"), (0, "K_B0")):
         a.op("LDA", "ZP", ST_H + idx_b); a.op("ADC", "ABSX", kb); a.op("STA", "ZP", T1 + idx_b)
     a.op("CLC")
     for idx_b, wb in ((3, W_B3), (2, W_B2), (1, W_B1), (0, W_B0)):
         a.op("LDA", "ZP", T1 + idx_b); a.op("ADC", "ABSX", wb); a.op("STA", "ZP", T1 + idx_b)
-
-    a.op("JSR", "ABS", "calc_S1_and_Ch_add_T1")
-    a.op("JSR", "ABS", "calc_S0_and_Maj_to_T2")
-    a.op("JSR", "ABS", "shift_state_regs")
+    a.op("JSR", "ABS", "calc_S1_Ch")
+    a.op("JSR", "ABS", "calc_S0_Maj")
+    a.op("LDX", "IMM", 27)
+    a.label("sh_st")
+    a.op("LDA", "ZPX", ST_A); a.op("STA", "ZPX", ST_B)
+    a.op("DEX"); a.op("BPL", "REL", "sh_st")
+    call_add32(ST_E, T1)
+    call_copy32(ST_A, T1)
+    call_add32(ST_A, T2)
 
     a.op("LDX", "ZP", RND); a.op("INX"); a.op("CPX", "IMM", 64)
     a.op("BEQ", "REL", "round_done"); a.op("JMP", "ABS", "round_loop"); a.label("round_done")
 
     a.op("LDX", "IMM", 0)
     a.label("add_back_h")
-    a.op("CLC")
-    for i in (3, 2, 1, 0):
-        a.op("LDA", "ZPX", H_ZP + i); a.op("ADC", "ZPX", ST_A + i); a.op("STA", "ZPX", H_ZP + i)
-    for _ in range(4): a.op("INX")
+    a.op("STX", "ZP", TMPB)
+    a.op("TXA"); a.op("TAY"); a.op("CLC"); a.op("ADC", "IMM", ST_A); a.op("TAX")
+    a.op("JSR", "ABS", "add32_xy")
+    a.op("LDA", "ZP", TMPB); a.op("CLC"); a.op("ADC", "IMM", 4); a.op("TAX")
     a.op("CPX", "IMM", 32); a.op("BNE", "REL", "add_back_h")
 
     a.op("CLC"); a.op("LDA", "ZP", BPTR); a.op("ADC", "IMM", 64); a.op("STA", "ZP", BPTR)
-    a.op("LDA", "ZP", BPTR + 1); a.op("ADC", "IMM", 0); a.op("STA", "ZP", BPTR + 1)
     a.op("DEC", "ZP", BCNT); a.op("BEQ", "REL", "blocks_done")
     a.op("JMP", "ABS", "block_loop")
     a.label("blocks_done")
 
-    # Format 32-byte digest into 64 lowercase ASCII hex characters at $0500..$053F
+    # 5. Format 64 hex chars & program 2C02 PPU
     a.op("LDX", "IMM", 0); a.op("LDY", "IMM", 0)
     a.label("hex_loop")
     a.op("LDA", "ZPX", H_ZP); a.op("LSR"); a.op("LSR"); a.op("LSR"); a.op("LSR")
-    a.op("JSR", "ABS", "nib_to_hex"); a.op("STA", "ABSY", HEX_OUT); a.op("INY")
+    a.op("JSR", "ABS", "nib_hex"); a.op("STA", "ABSY", HEX_OUT); a.op("INY")
     a.op("LDA", "ZPX", H_ZP); a.op("AND", "IMM", 0x0F)
-    a.op("JSR", "ABS", "nib_to_hex"); a.op("STA", "ABSY", HEX_OUT); a.op("INY")
+    a.op("JSR", "ABS", "nib_hex"); a.op("STA", "ABSY", HEX_OUT); a.op("INY")
     a.op("INX"); a.op("CPX", "IMM", 32); a.op("BNE", "REL", "hex_loop")
 
-    # Program PPU palettes, nametable, attributes, and 4x16 hex display
     a.op("BIT", "ABS", 0x2002)
-    a.op("LDA", "IMM", 0x3F); a.op("STA", "ABS", 0x2006)
-    a.op("LDA", "IMM", 0x00); a.op("STA", "ABS", 0x2006)
+    a.op("LDA", "IMM", 0x3F); a.op("STA", "ABS", 0x2006); a.op("LDA", "IMM", 0x00); a.op("STA", "ABS", 0x2006)
     a.op("LDX", "IMM", 0)
-    a.label("pal_loop")
-    a.op("LDA", "ABSX", "palette_data"); a.op("STA", "ABS", 0x2007)
-    a.op("INX"); a.op("CPX", "IMM", 16); a.op("BNE", "REL", "pal_loop")
+    a.label("pal_lp")
+    a.op("LDA", "ABSX", "pal_data"); a.op("STA", "ABS", 0x2007)
+    a.op("INX"); a.op("CPX", "IMM", 16); a.op("BNE", "REL", "pal_lp")
 
-    a.op("LDA", "IMM", 0x20); a.op("STA", "ABS", 0x2006)
-    a.op("LDA", "IMM", 0x00); a.op("STA", "ABS", 0x2006)
+    a.op("LDA", "IMM", 0x20); a.op("STA", "ABS", 0x2006); a.op("LDA", "IMM", 0x00); a.op("STA", "ABS", 0x2006)
     a.op("LDA", "IMM", 0x20); a.op("LDY", "IMM", 4); a.op("LDX", "IMM", 0)
     a.label("nt_clr")
     a.op("STA", "ABS", 0x2007); a.op("INX"); a.op("BNE", "REL", "nt_clr")
     a.op("DEY"); a.op("BNE", "REL", "nt_clr")
 
-    a.op("LDA", "IMM", 0x23); a.op("STA", "ABS", 0x2006)
-    a.op("LDA", "IMM", 0xC0); a.op("STA", "ABS", 0x2006)
+    a.op("LDA", "IMM", 0x23); a.op("STA", "ABS", 0x2006); a.op("LDA", "IMM", 0xC0); a.op("STA", "ABS", 0x2006)
     a.op("LDX", "IMM", 0)
-    a.label("attr_loop")
-    a.op("LDA", "ABSX", "attr_table"); a.op("STA", "ABS", 0x2007)
-    a.op("INX"); a.op("CPX", "IMM", 64); a.op("BNE", "REL", "attr_loop")
+    a.label("attr_lp")
+    a.op("LDA", "IMM", 0x00)
+    a.op("CPX", "IMM", 16); a.op("BCC", "REL", "attr_w")
+    a.op("CPX", "IMM", 40); a.op("BCS", "REL", "attr_w")
+    a.op("LDA", "IMM", 0x55)
+    a.label("attr_w")
+    a.op("STA", "ABS", 0x2007); a.op("INX"); a.op("CPX", "IMM", 64); a.op("BNE", "REL", "attr_lp")
 
-    a.op("LDA", "IMM", "<ui_script"); a.op("STA", "ZP", BPTR)
-    a.op("LDA", "IMM", ">ui_script"); a.op("STA", "ZP", BPTR + 1)
-    a.label("ui_next_str")
-    a.op("LDY", "IMM", 0); a.op("LDA", "INDY", BPTR); a.op("BEQ", "REL", "ui_done")
+    a.op("LDA", "IMM", "<ui_scr"); a.op("STA", "ZP", BPTR)
+    a.op("LDA", "IMM", ">ui_scr"); a.op("STA", "ZP", BPTR + 1)
+    a.label("ui_nxt")
+    a.op("LDY", "IMM", 0); a.op("LDA", "INDY", BPTR); a.op("BEQ", "REL", "ui_dn")
     a.op("STA", "ABS", 0x2006); a.op("INY")
     a.op("LDA", "INDY", BPTR); a.op("STA", "ABS", 0x2006); a.op("INY")
     a.op("LDA", "INDY", BPTR); a.op("TAX"); a.op("INY")
-    a.label("ui_chr_loop")
+    a.label("ui_ch")
     a.op("LDA", "INDY", BPTR); a.op("STA", "ABS", 0x2007); a.op("INY")
-    a.op("DEX"); a.op("BNE", "REL", "ui_chr_loop")
+    a.op("DEX"); a.op("BNE", "REL", "ui_ch")
     a.op("TYA"); a.op("CLC"); a.op("ADC", "ZP", BPTR); a.op("STA", "ZP", BPTR)
-    a.op("LDA", "ZP", BPTR + 1); a.op("ADC", "IMM", 0); a.op("STA", "ZP", BPTR + 1)
-    a.op("JMP", "ABS", "ui_next_str")
-    a.label("ui_done")
+    a.op("BCC", "REL", "ui_nxt"); a.op("INC", "ZP", BPTR + 1); a.op("JMP", "ABS", "ui_nxt")
+    a.label("ui_dn")
 
     a.op("LDX", "IMM", 0)
     for r_idx, ppu_addr in enumerate((0x2168, 0x21A8, 0x21E8, 0x2228)):
-        a.op("LDA", "IMM", (ppu_addr >> 8) & 0xFF); a.op("STA", "ABS", 0x2006)
-        a.op("LDA", "IMM", ppu_addr & 0xFF);        a.op("STA", "ABS", 0x2006)
+        a.op("LDA", "IMM", ppu_addr >> 8); a.op("STA", "ABS", 0x2006)
+        a.op("LDA", "IMM", ppu_addr & 0xFF); a.op("STA", "ABS", 0x2006)
         a.op("LDY", "IMM", 16)
-        lbl = f"wr_hash_row_{r_idx}"
-        a.label(lbl)
+        lbl = f"wh_{r_idx}"; a.label(lbl)
         a.op("LDA", "ABSX", HEX_OUT); a.op("STA", "ABS", 0x2007)
         a.op("INX"); a.op("DEY"); a.op("BNE", "REL", lbl)
 
@@ -756,32 +774,41 @@ def build_nes_prg_f000() -> bytes:
     a.op("LDA", "IMM", 0x00); a.op("STA", "ABS", 0x2005); a.op("STA", "ABS", 0x2005)
     a.op("LDA", "IMM", 0x80); a.op("STA", "ABS", 0x2000)
     a.op("LDA", "IMM", 0x0A); a.op("STA", "ABS", 0x2001)
+    a.label("spin"); a.op("JMP", "ABS", "spin")
 
-    a.label("forever"); a.op("JMP", "ABS", "forever")
-
-    a.label("nmi")
-    a.op("PHA"); a.op("BIT", "ABS", 0x2002)
-    a.op("LDA", "IMM", 0x00); a.op("STA", "ABS", 0x2005); a.op("STA", "ABS", 0x2005)
-    a.op("PLA")
-    a.label("irq"); a.op("RTI")
-
-    a.label("nib_to_hex")
-    a.op("CMP", "IMM", 10); a.op("BCC", "REL", "nib_digit")
-    a.op("CLC"); a.op("ADC", "IMM", ord('a') - 10); a.op("RTS")
-    a.label("nib_digit")
-    a.op("CLC"); a.op("ADC", "IMM", ord('0')); a.op("RTS")
-
-    a.label("rotr1_r0")
-    a.op("LDA", "ZP", R0 + 3); a.op("LSR")
-    for i in range(4): a.op("ROR", "ZP", R0 + i)
+    a.label("copy32_xy")
+    a.op("LDA", "IMM", 4); a.op("STA", "ZP", SHCNT)
+    a.label("cp32_lp")
+    a.op("LDA", "ZPX", 0); a.op("STA", "ABSY", 0x0000)
+    a.op("INX"); a.op("INY"); a.op("DEC", "ZP", SHCNT); a.op("BNE", "REL", "cp32_lp")
     a.op("RTS")
 
-    a.label("rotr8_r0")
-    a.op("LDA", "ZP", R0 + 3); a.op("PHA")
-    a.op("LDA", "ZP", R0 + 2); a.op("STA", "ZP", R0 + 3)
-    a.op("LDA", "ZP", R0 + 1); a.op("STA", "ZP", R0 + 2)
-    a.op("LDA", "ZP", R0 + 0); a.op("STA", "ZP", R0 + 1)
-    a.op("PLA");               a.op("STA", "ZP", R0 + 0)
+    a.label("xor32_xy")
+    a.op("LDA", "IMM", 4); a.op("STA", "ZP", SHCNT)
+    a.label("xr32_lp")
+    a.op("LDA", "ABSY", 0x0000); a.op("EOR", "ZPX", 0); a.op("STA", "ABSY", 0x0000)
+    a.op("INX"); a.op("INY"); a.op("DEC", "ZP", SHCNT); a.op("BNE", "REL", "xr32_lp")
+    a.op("RTS")
+
+    a.label("add32_xy")
+    a.op("INX"); a.op("INX"); a.op("INX")
+    a.op("INY"); a.op("INY"); a.op("INY")
+    a.op("CLC"); a.op("LDA", "IMM", 4); a.op("STA", "ZP", SHCNT)
+    a.label("ad32_lp")
+    a.op("LDA", "ABSY", 0x0000); a.op("ADC", "ZPX", 0); a.op("STA", "ABSY", 0x0000)
+    a.op("DEX"); a.op("DEY"); a.op("DEC", "ZP", SHCNT); a.op("BNE", "REL", "ad32_lp")
+    a.op("RTS")
+
+    a.label("nib_hex")
+    a.op("CMP", "IMM", 10); a.op("BCC", "REL", "nib_d")
+    a.op("CLC"); a.op("ADC", "IMM", ord('a') - 10); a.op("RTS")
+    a.label("nib_d"); a.op("CLC"); a.op("ADC", "IMM", ord('0')); a.op("RTS")
+
+    a.label("rotr_y_r0")
+    a.label("ry_lp")
+    a.op("LDA", "ZP", R0 + 3); a.op("LSR")
+    for i in range(4): a.op("ROR", "ZP", R0 + i)
+    a.op("DEY"); a.op("BNE", "REL", "ry_lp")
     a.op("RTS")
 
     a.label("shr1_r0")
@@ -790,235 +817,292 @@ def build_nes_prg_f000() -> bytes:
     a.op("RTS")
 
     a.label("calc_s0")
-    copy32_zp(R2, R0)
+    call_copy32(R2, R0)
     for _ in range(3): a.op("JSR", "ABS", "shr1_r0")
-    copy32_zp(R1, R0); copy32_zp(R0, R2)
-    for _ in range(7): a.op("JSR", "ABS", "rotr1_r0")
-    xor32_zp(R1, R0); a.op("JSR", "ABS", "rotr8_r0")
-    for _ in range(3): a.op("JSR", "ABS", "rotr1_r0")
-    xor32_zp(R1, R0); a.op("RTS")
+    call_copy32(R1, R0); call_copy32(R0, R2)
+    call_rotr_n(7); call_xor32(R1, R0)
+    call_rotr_n(11); call_xor32(R1, R0)
+    a.op("RTS")
 
     a.label("calc_s1")
-    copy32_zp(T1, R0)
-    a.op("LDA", "ZP", R0 + 2); a.op("STA", "ZP", R0 + 3)
-    a.op("LDA", "ZP", R0 + 1); a.op("STA", "ZP", R0 + 2)
-    a.op("LDA", "ZP", R0 + 0); a.op("STA", "ZP", R0 + 1)
-    a.op("LDA", "IMM", 0);     a.op("STA", "ZP", R0 + 0)
-    a.op("JSR", "ABS", "shr1_r0"); a.op("JSR", "ABS", "shr1_r0")
-    copy32_zp(R2, R0); copy32_zp(R0, T1)
-    a.op("JSR", "ABS", "rotr8_r0"); a.op("JSR", "ABS", "rotr8_r0"); a.op("JSR", "ABS", "rotr1_r0")
-    xor32_zp(R2, R0)
-    a.op("JSR", "ABS", "rotr1_r0"); a.op("JSR", "ABS", "rotr1_r0")
-    xor32_zp(R2, R0); a.op("RTS")
-
-    a.label("calc_S1_and_Ch_add_T1")
-    copy32_zp(R0, ST_E)
-    for _ in range(6): a.op("JSR", "ABS", "rotr1_r0")
-    copy32_zp(R1, R0)
-    for _ in range(5): a.op("JSR", "ABS", "rotr1_r0")
-    xor32_zp(R1, R0); a.op("JSR", "ABS", "rotr8_r0")
-    for _ in range(6): a.op("JSR", "ABS", "rotr1_r0")
-    xor32_zp(R1, R0); add32_zp(T1, R1)
-    for i in range(4):
-        a.op("LDA", "ZP", ST_F + i); a.op("EOR", "ZP", ST_G + i)
-        a.op("AND", "ZP", ST_E + i); a.op("EOR", "ZP", ST_G + i)
-        a.op("STA", "ZP", R1 + i)
-    add32_zp(T1, R1); a.op("RTS")
-
-    a.label("calc_S0_and_Maj_to_T2")
-    copy32_zp(R0, ST_A)
-    a.op("JSR", "ABS", "rotr1_r0"); a.op("JSR", "ABS", "rotr1_r0")
-    copy32_zp(T2, R0); a.op("JSR", "ABS", "rotr8_r0")
-    for _ in range(3): a.op("JSR", "ABS", "rotr1_r0")
-    xor32_zp(T2, R0); a.op("JSR", "ABS", "rotr8_r0"); a.op("JSR", "ABS", "rotr1_r0")
-    xor32_zp(T2, R0)
-    for i in range(4):
-        a.op("LDA", "ZP", ST_A + i); a.op("AND", "ZP", ST_B + i); a.op("STA", "ZP", TMPB)
-        a.op("LDA", "ZP", ST_A + i); a.op("EOR", "ZP", ST_B + i); a.op("AND", "ZP", ST_C + i)
-        a.op("ORA", "ZP", TMPB);     a.op("STA", "ZP", R1 + i)
-    add32_zp(T2, R1); a.op("RTS")
-
-    a.label("shift_state_regs")
-    copy32_zp(ST_H, ST_G); copy32_zp(ST_G, ST_F); copy32_zp(ST_F, ST_E)
-    copy32_zp(ST_E, ST_D); add32_zp(ST_E, T1)
-    copy32_zp(ST_D, ST_C); copy32_zp(ST_C, ST_B); copy32_zp(ST_B, ST_A)
-    copy32_zp(ST_A, T1);   add32_zp(ST_A, T2)
+    call_copy32(T1, R0)
+    for _ in range(10): a.op("JSR", "ABS", "shr1_r0")
+    call_copy32(R2, R0); call_copy32(R0, T1)
+    call_rotr_n(17); call_xor32(R2, R0)
+    call_rotr_n(2);  call_xor32(R2, R0)
     a.op("RTS")
+
+    a.label("calc_S1_Ch")
+    call_copy32(R0, ST_E)
+    call_rotr_n(6);  call_copy32(R1, R0)
+    call_rotr_n(5);  call_xor32(R1, R0)
+    call_rotr_n(14); call_xor32(R1, R0)
+    call_add32(T1, R1)
+    a.op("LDX", "IMM", 3)
+    a.label("ch_lp")
+    a.op("LDA", "ZPX", ST_F); a.op("EOR", "ZPX", ST_G); a.op("AND", "ZPX", ST_E); a.op("EOR", "ZPX", ST_G); a.op("STA", "ZPX", R1)
+    a.op("DEX"); a.op("BPL", "REL", "ch_lp")
+    call_add32(T1, R1); a.op("RTS")
+
+    a.label("calc_S0_Maj")
+    call_copy32(R0, ST_A)
+    call_rotr_n(2);  call_copy32(T2, R0)
+    call_rotr_n(11); call_xor32(T2, R0)
+    call_rotr_n(9);  call_xor32(T2, R0)
+    a.op("LDX", "IMM", 3)
+    a.label("maj_lp")
+    a.op("LDA", "ZPX", ST_A); a.op("AND", "ZPX", ST_B); a.op("STA", "ZP", TMPB)
+    a.op("LDA", "ZPX", ST_A); a.op("EOR", "ZPX", ST_B); a.op("AND", "ZPX", ST_C); a.op("ORA", "ZP", TMPB); a.op("STA", "ZPX", R1)
+    a.op("DEX"); a.op("BPL", "REL", "maj_lp")
+    call_add32(T2, R1); a.op("RTS")
 
     a.label("K_B0"); a.db([(w >> 24) & 0xFF for w in K_SHA256])
     a.label("K_B1"); a.db([(w >> 16) & 0xFF for w in K_SHA256])
     a.label("K_B2"); a.db([(w >>  8) & 0xFF for w in K_SHA256])
     a.label("K_B3"); a.db([ w        & 0xFF for w in K_SHA256])
 
-    a.label("palette_data")
-    a.db([
-        0x0F, 0x01, 0x11, 0x21,
-        0x0F, 0x0F, 0x01, 0x30,
-        0x0F, 0x0F, 0x1A, 0x2A,
-        0x0F, 0x0F, 0x00, 0x10,
-    ])
-
-    a.label("attr_table")
-    a.db([0x00] * 16 + [0x55] * 24 + [0x00] * 24)
+    a.label("pal_data")
+    a.db([0x0F,0x01,0x11,0x21, 0x0F,0x0F,0x01,0x30, 0x0F,0x0F,0x1A,0x2A, 0x0F,0x0F,0x00,0x10])
 
     ui = bytearray()
-    def add_str(row: int, col: int, text_bytes: bytes):
-        addr = 0x2000 + row * 32 + col
-        ui.extend([addr >> 8, addr & 0xFF, len(text_bytes)])
-        ui.extend(text_bytes)
+    def add_str(row, col, tb):
+        ad = 0x2000 + row * 32 + col
+        ui.extend([ad >> 8, ad & 0xFF, len(tb)]); ui.extend(tb)
 
-    add_str(3,  4, b"SHA-256 HASHQUINE POLYGLOT")
-    add_str(5,  6, b"PDF 1.7  +  NES NROM-256")
-    add_str(7,  4, b"$ sha256sum hashquine")
-    add_str(9,  6, bytes([0x01]) + bytes([0x02] * 18) + bytes([0x03]))
+    ui_texts = [
+        (3,  3, b"SHA-256 HASHQUINE POLYGLOT"),
+        (5,  4, b"16400B PDF + NES NROM-128"),
+        (7,  4, b"$ sha256sum hashquine"),
+        (22, 3, b"256-BIT MIDSTATE + 3 BLOCKS"),
+        (24, 4, b"COMPUTED LIVE ON MOS 6502"),
+    ]
+    for r, c, t in ui_texts:
+        add_str(r, c, t)
+    add_str(9, 6, bytes([1]) + bytes([2] * 18) + bytes([3]))
     for r in range(10, 19):
-        add_str(r, 6,  bytes([0x04]))
-        add_str(r, 25, bytes([0x05]))
-    add_str(19, 6, bytes([0x06]) + bytes([0x02] * 18) + bytes([0x07]))
-    add_str(22, 4, b"256-BIT M-D MIDSTATE + 3 BLK")
-    add_str(24, 5, b"COMPUTED LIVE ON MOS 6502")
-    ui.append(0x00)
-    a.label("ui_script"); a.db(ui)
+        add_str(r, 6, bytes([4]))
+        add_str(r, 25, bytes([5]))
+    add_str(19, 6, bytes([6]) + bytes([2] * 18) + bytes([7]))
+    ui.append(0)
+    a.label("ui_scr"); a.db(ui)
+
+    used_codes = set(b"0123456789abcdef") | {1, 2, 3, 4, 5, 6, 7}
+    for _, _, t in ui_texts:
+        used_codes.update(t)
+    used_codes.discard(ord(' '))
+    ftbl = bytearray()
+    for code in sorted(used_codes):
+        ftbl.append(code)
+        ftbl.extend(FONT_GLYPHS_8X8[code])
+    ftbl.append(0)
+    a.label("font_tbl"); a.db(ftbl)
 
     code, labels = a.assemble()
-    assert len(code) <= 0x0FFA
-    prg_f000 = bytearray(code)
-    prg_f000.extend(b"\xFF" * (0x0FFA - len(prg_f000)))
-    prg_f000.extend(struct.pack("<HHH", labels["nmi"], labels["reset"], labels["irq"]))
-    assert len(prg_f000) == 0x1000
-    return bytes(prg_f000)
+    assert labels["nmi"] == 0xF30A and labels["irq"] == 0xF325 and labels["reset"] == 0xF330
+    return code
 
 
 # =============================================================================
-# 4. Assemble Complete 40,976-Byte PDF + NES ROM Polyglot
+# 4. Exact 16,400-Byte PDF 1.7 + NES NROM-128 Polyglot Builder
 # =============================================================================
 
-DEFAULT_NONCE = b"NBCNDGAAAAAAAADA"
+def make_vert_early_knots() -> tuple[list, str, str]:
+    """
+    Build 96-knot vertical shading grid (64 active bars + 32 `"0 0"` early-exit
+    center-gap knots covering the 10-pt masked whitespace between left [3,6] and
+    right [16,19] vertical bars), saving ~27% of all vertical shading evaluations
+    while keeping >= 0.84 pt guard across both exact engines and Chrome's 256-LUT.
+    """
+    L = 704.0
+    reqs = []
+    for c in range(32):
+        for lo, hi in ((3.0, 6.0), (16.0, 19.0)):
+            x0, x1 = 22 * c + lo, 22 * c + hi
+            t0 = min(x0 / L, int((x0 / L) * 255) / 256.0)
+            t1 = max(x1 / L, int((x1 / L) * 255) / 256.0)
+            reqs.append((t0, t1))
+    cur_t = 0.0
+    knots = []
+    pad = 0.0012
+    for idx, (t0, t1) in enumerate(reqs):
+        a0 = max(cur_t, t0 - pad)
+        a1 = min(1.0 if idx == 63 else reqs[idx + 1][0] - pad, t1 + pad)
+        if a0 - cur_t >= 0.0055:
+            knots.append((cur_t, a0, None))
+            cur_t = a0
+        knots.append((cur_t, a1, idx))
+        cur_t = a1
+    if 1.0 - cur_t >= 0.0055:
+        knots.append((cur_t, 1.0, None))
+    else:
+        knots[-1] = (knots[-1][0], 1.0, knots[-1][2])
+    bnds_str = " ".join(f"{k[0]:.3f}".lstrip("0").rstrip("0") for k in knots[1:])
+    fns_str  = " ".join(["5 0 R"] * len(knots))
+    return knots, fns_str, bnds_str
+
 
 def build_polyglot(nonce_16b: bytes = DEFAULT_NONCE) -> bytes:
-    assert len(nonce_16b) == 16
-    XREF_POS = 39800
-    tail_44b = f"\nendstream\nendobj\nstartxref\n{XREF_POS}\n%%EOF\n%%%\n".encode()
+    assert len(nonce_16b) == 16, "Nonce must be exact 16 ASCII bytes"
+    XREF_POS = 15550
+    # 6-byte 6502 hardware vectors at 16,394..16,399 ($FFFA..$FFFF):
+    #   NMI = $F30A (`\n\xf3`), RESET = $F330 (`0\xf3`), IRQ = $F325 (`%\xf3`)
+    tail_44b = f"endstream endobj\nstartxref\n{XREF_POS}\n%%EOF".encode() + b"\n\xf30\xf3%\xf3"
     assert len(tail_44b) == 44
 
-    ps_src = compile_3block_28strip_ps(tail_44b)
+    ps_src = compile_3block_448seg_ps(tail_44b)
     ps_comp = zlib.compress(ps_src.encode(), 9)
 
-    sh_dicts = []
     cmds = [
-        "/GS0 gs",
-        "0.09 0.11 0.17 rg 0 0 760 200 re f",
-        "0.22 0.27 0.38 RG 1.5 w 16 16 728 168 re S",
-        "0.955 0.965 0.986 rg 24 44 712 84 re f",
-        "0.78 0.82 0.90 RG 1 w 24 44 712 84 re S",
-        "BT /F1 13 Tf 0.55 0.78 1.00 rg 26 152 Td (SHA-256 HASHQUINE  //  PDF 1.7 + NES NROM-256 POLYGLOT) Tj ET",
-        "BT /F2 10 Tf 0.62 0.68 0.78 rg 26 136 Td ($ sha256sum hashquine) Tj ET",
-        "BT /F2 9 Tf 0.45 0.52 0.64 rg 26 26 Td (Computed dynamically at render time from 256-bit Merkle-Damgard midstate + 3 SHA-256 blocks in 16-bit limbs) Tj ET",
+        "/G gs",
+        "0.09 0.11 0.17 rg 0 0 760 220 re f",
+        "0.22 0.27 0.38 RG 1.5 w 14 14 732 192 re S",
+        "0.955 0.965 0.988 rg 22 42 716 106 re f",
+        "0.78 0.82 0.90 RG 1 w 22 42 716 106 re S",
+        "BT /F1 13 Tf 0.55 0.78 1.00 rg 24 174 Td (SHA-256 HASHQUINE  //  16,400-BYTE PDF 1.7 + NES NROM-128 POLYGLOT) Tj ET",
+        "BT /F2 10 Tf 0.62 0.68 0.78 rg 24 157 Td ($ sha256sum hashquine) Tj ET",
+        "BT /F2 8.8 Tf 0.45 0.52 0.64 rg 24 24 Td (Computed dynamically at render time from 256-bit Merkle-Damgard midstate + 3 SHA-256 blocks in 16-bit limbs) Tj ET",
     ]
 
-    K_STITCH = 32
-    keps = 0.000004
-    fns_32 = " ".join(["5 0 R"] * K_STITCH)
-    bnds_32 = " ".join(f"{i / K_STITCH:.5f}".lstrip("0") for i in range(1, K_STITCH))
+    # Pack all 10 display bands (448 segments) into 7 /ShadingType 2 objects (/S0../S6):
+    #   * /S0../S2 each multiplex 2 horizontal bands via `2 0 0 1 {28,-676} 0 cm`
+    #     (reusing PDF.js's `localShadingPatternCache` + `(4*i - 0.5)/256` Chrome LUT alignment)
+    #   * /S3../S6 render the 4 vertical bands with 32 `"0 0"` early-exit center-gap knots
+    fns_64  = " ".join(["5 0 R"] * 64)
+    bnds_64 = " ".join(f"{(4*i - 0.5)/256:.5f}".lstrip("0").rstrip("0") for i in range(1, 64))
+    v_knots, fns_v, bnds_v = make_vert_early_knots()
 
-    for s_idx in range(28):
-        r = s_idx >> 2
-        q = s_idx & 3
-        s_lo = s_idx / 28.0
-        s_hi = (s_idx + 1) / 28.0
-        xs = PDF_X_BASE + q * PDF_Q_W
-        xe = xs + PDF_Q_W
-        gy = PDF_TOP_Y - r * PDF_ROW_H
-        enc = " ".join(
-            f"{(s_lo + (i / K_STITCH) * (s_hi - s_lo) + keps):.6f}".lstrip("0") + " "
-            + f"{(s_lo + ((i + 1) / K_STITCH) * (s_hi - s_lo) - keps):.6f}".lstrip("0")
-            for i in range(K_STITCH)
-        )
+    horiz_bands = [
+        (0, int(PDF_ROW_BY[0]) + 27, 0),
+        (0, int(PDF_ROW_BY[0]) + 13, 6),
+        (0, int(PDF_ROW_BY[0]) - 1,  3),
+        (1, int(PDF_ROW_BY[1]) + 27, 0),
+        (1, int(PDF_ROW_BY[1]) + 13, 6),
+        (1, int(PDF_ROW_BY[1]) - 1,  3),
+    ]
+
+    sh_dicts = []
+    for pair_idx in range(3):
+        enc = []
+        for half in range(2):
+            r2, y0, seg_i = horiz_bands[2 * pair_idx + half]
+            for col_32 in range(32):
+                slot = (r2 * 32 + col_32) * 7 + seg_i + 1
+                enc.append(f"{slot} {slot}")
+            tx = 28 if half == 0 else -676
+            cmds.append(f"q 30 {y0} 700 3 re W n 2 0 0 1 {tx} 0 cm /S{pair_idx} sh Q")
         sh_dicts.append(
-            f"/S{s_idx}<</ShadingType 2/ColorSpace 7 0 R/Domain[0 1]"
-            f"/Coords[{xs:.2f} 0 {xe:.2f} 0]/Extend[false false]"
-            f"/Function<</FunctionType 3/Domain[0 1]/Functions 8 0 R/Bounds 9 0 R/Encode[{enc}]>>>>"
+            f"/S{pair_idx}<</ShadingType 2/ColorSpace 7 0 R/Coords 10 0 R"
+            f"/Function<</FunctionType 3/Domain[0 1]/Functions 8 0 R/Bounds 9 0 R/Encode[{' '.join(enc)}]>>>>"
         )
-        cmds.append(f"q {xs:.3f} {gy:.3f} {PDF_Q_W:.3f} {PDF_ROW_H + 0.04:.3f} re W n /S{s_idx} sh Q")
+
+    vert_bands = [
+        (0, int(PDF_ROW_BY[0]) + 17, (5, 1)),
+        (0, int(PDF_ROW_BY[0]) + 3,  (4, 2)),
+        (1, int(PDF_ROW_BY[1]) + 17, (5, 1)),
+        (1, int(PDF_ROW_BY[1]) + 3,  (4, 2)),
+    ]
+    for v_idx, (r2, y0, seg_pair) in enumerate(vert_bands):
+        s_k = 3 + v_idx
+        slots_64 = []
+        for col_32 in range(32):
+            for seg_i in seg_pair:
+                slots_64.append((r2 * 32 + col_32) * 7 + seg_i + 1)
+        enc = ["0 0" if k[2] is None else f"{slots_64[k[2]]} {slots_64[k[2]]}" for k in v_knots]
+        cmds.append(f"q 28 {y0} 704 9 re W n 1 0 0 1 28 0 cm /S{s_k} sh Q")
+        sh_dicts.append(
+            f"/S{s_k}<</ShadingType 2/ColorSpace 7 0 R/Coords 10 0 R"
+            f"/Function<</FunctionType 3/Domain[0 1]/Functions 11 0 R/Bounds 12 0 R/Encode[{' '.join(enc)}]>>>>"
+        )
+
+    cell_mask = (
+        "-3 43 6 104 re "
+        "-6 54 12 5 re -6 68 12 5 re -6 82 12 5 re "
+        "-6 102 12 5 re -6 116 12 5 re -6 130 12 5 re "
+        "6 58 10 11 re 6 72 10 11 re 6 106 10 11 re 6 120 10 11 re f"
+    )
+    right_edge_mask = (
+        "-3 43 6 104 re "
+        "-6 54 12 5 re -6 68 12 5 re -6 82 12 5 re "
+        "-6 102 12 5 re -6 116 12 5 re -6 130 12 5 re f"
+    )
+    cmds.append("q 0.955 0.965 0.988 rg 1 0 0 1 28 0 cm")
+    for _ in range(32):
+        cmds.append(cell_mask)
+        cmds.append("1 0 0 1 22 0 cm")
+    cmds.append(right_edge_mask + " Q")
 
     cs_comp = zlib.compress(("\n".join(cmds) + "\n").encode(), 9)
-    cnames = " ".join(["/Cyan", "/Magenta", "/Yellow", "/Black"] + [f"/C{i}" for i in range(4, 25)])
+    cnames = " ".join(["/Cyan", "/Magenta", "/Yellow", "/Black"] + [f"/a{i}" for i in range(4, 25)])
     dom25 = "0 1 " * 25
 
-    # 16-byte iNES 1.0 Header (Mapper 0 NROM-256: 2x16KB PRG-ROM, 1x8KB CHR-ROM)
-    buf = bytearray(b"NES\x1a\x02\x01\x00\x00" + b"\x00" * 8)
+    # 16-byte iNES 1.0 Header (Mapper 0 NROM-128: 1x16KB PRG-ROM, 0x8KB CHR-ROM -> 8KB CHR-RAM)
+    buf = bytearray(b"NES\x1a\x01\x00\x00\x00" + b"\x00" * 8)
     assert len(buf) == 16
 
-    # PDF Header at byte 16 ($8000 in PRG-ROM)
+    # PDF Header at byte 16 ($C000 in PRG-ROM)
     buf.extend(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
 
     objs = {
         1: b"1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n",
         2: b"2 0 obj\n<</Type/Pages/Kids[3 0 R]/Count 1>>\nendobj\n",
         3: (
-            f"3 0 obj\n<</Type/Page/Parent 2 0 R/MediaBox[0 0 760 200]/Resources<<"
-            f"/ExtGState<</GS0<</Type/ExtGState/SM 0.012>>>>"
-            f"/Font<</F1<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold>>/F2<</Type/Font/Subtype/Type1/BaseFont/Courier-Bold>>>>"
+            f"3 0 obj\n<</Type/Page/Parent 2 0 R/MediaBox[0 0 760 220]/Resources<<"
+            f"/ExtGState<</G<</SM 1.0>>>>"
+            f"/Font<</F1<</Subtype/Type1/BaseFont/Helvetica-Bold>>/F2<</Subtype/Type1/BaseFont/Courier-Bold>>>>"
             f"/Shading<<{''.join(sh_dicts)}>>"
             f">>/Contents 6 0 R>>\nendobj\n"
         ).encode(),
         4: f"4 0 obj\n<</FunctionType 4/Domain[{dom25}]/Range[0 1 0 1 0 1]/Filter/FlateDecode/Length {len(ps_comp)}>>\nstream\n".encode() + ps_comp + b"\nendstream\nendobj\n",
         6: f"6 0 obj\n<</Filter/FlateDecode/Length {len(cs_comp)}>>\nstream\n".encode() + cs_comp + b"\nendstream\nendobj\n",
         7: f"7 0 obj\n[/DeviceN[{cnames}]/DeviceRGB 4 0 R]\nendobj\n".encode(),
-        8: f"8 0 obj\n[{fns_32}]\nendobj\n".encode(),
-        9: f"9 0 obj\n[{bnds_32}]\nendobj\n".encode(),
+        8: f"8 0 obj\n[{fns_64}]\nendobj\n".encode(),
+        9: f"9 0 obj\n[{bnds_64}]\nendobj\n".encode(),
+        10: b"10 0 obj\n[0 0 704 0]\nendobj\n",
+        11: f"11 0 obj\n[{fns_v}]\nendobj\n".encode(),
+        12: f"12 0 obj\n[{bnds_v}]\nendobj\n".encode(),
     }
 
-    # 16-byte whitespace absorbers before every object & xref so both 0-based (Poppler/GS)
-    # and %PDF-header-relative (+16, QPDF/PDFium/Acrobat) xref offsets resolve cleanly!
     offs = {}
-    for oid in (1, 2, 3, 4, 6, 7, 8, 9):
+    for oid in (1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12):
         offs[oid] = len(buf)
         buf.extend(b" " * 15 + b"\n")
         buf.extend(objs[oid])
 
-    # Place 6502 engine + vectors at PRG-ROM $F000..$FFFF (file offsets 28,688 .. 32,783)
-    PRG_F000_OFFSET = 16 + 0x7000  # 28,688
-    assert len(buf) <= PRG_F000_OFFSET, f"PDF objects overflowed $F000: {len(buf)}"
-    buf.extend(b"\x00" * (PRG_F000_OFFSET - len(buf)))
-    buf.extend(build_nes_prg_f000())
-    assert len(buf) == 16 + 32768  # 32,784 (end of PRG-ROM!)
-
-    # Place 2 KB NES CHR-ROM font at CHR-ROM $0000..$07FF (file offsets 32,784 .. 34,831)
-    buf.extend(build_chr_font_2kb())
-    assert len(buf) == 32784 + 2048  # 34,832
-
-    # Pad upper CHR-ROM up to XREF_POS (39,800)
+    # Place compact 6502 NROM-128 + CHR-RAM engine at PRG-ROM $F30A (file offset 13,082)
+    PRG_F30A_OFFSET = 16 + 0x330A  # 13,082
+    assert len(buf) <= PRG_F30A_OFFSET, f"PDF objects overflowed $F30A: {len(buf)}"
+    buf.extend(b"\x00" * (PRG_F30A_OFFSET - len(buf)))
+    buf.extend(build_nes_prg_f30a())
+    assert len(buf) <= XREF_POS, f"6502 engine overflowed XREF_POS: {len(buf)}"
     buf.extend(b"\x00" * (XREF_POS - len(buf)))
-    assert len(buf) == XREF_POS
     buf.extend(b" " * 15 + b"\n")
 
-    # Suffix after 16-byte nonce is `)     >>\nstream\n` (exact 16 bytes -> 40,816..40,831),
-    # placing nonce_16b at exact word-aligned offsets 40,800..40,815 (W[8..11] of Block 637)!
+    # Suffix `)     >>\nstream\n` is exact 16 bytes -> 16,240..16,255,
+    # placing nonce_16b at exact word-aligned offsets 16,224..16,239 (W[8..11] of Block 253)!
     obj5_hdr_core = (
-        f"5 0 obj\n<</FunctionType 0/Domain[0 1]/Range[{dom25}]/Size[2]/BitsPerSample 16/Length 100/V(".encode()
+        f"5 0 obj\n<</FunctionType 0/Domain[0 449]/Range[{dom25}]/Size[2]/BitsPerSample 16/Length 100/V(".encode()
         + nonce_16b
         + b")     >>\nstream\n"
     )
-    offs[5] = 40832 - len(obj5_hdr_core) - 16
+    offs[5] = 16256 - len(obj5_hdr_core) - 16
 
-    xr = bytearray(b"xref\n0 10\n0000000000 65535 f \n")
-    for i in range(1, 10):
+    xr = bytearray(b"xref\n0 13\n0000000000 65535 f \n")
+    for i in range(1, 13):
         xr.extend(f"{offs[i]:010d} 00000 n \n".encode())
-    xr.extend(b"trailer\n<</Size 10/Root 1 0 R>>\n")
+    xr.extend(b"trailer\n<</Size 13/Root 1 0 R>>\n")
     buf.extend(xr)
     assert len(buf) < offs[5]
     buf.extend(b"%" * (offs[5] - 1 - len(buf)) + b"\n")
     buf.extend(b" " * 15 + b"\n")
     buf.extend(obj5_hdr_core)
-    assert len(buf) == 40832  # Exact 638-block Merkle-Damgard boundary!
-    assert buf[40800:40816] == nonce_16b
+    assert len(buf) == 16256  # Exact 254-block Merkle-Damgard boundary!
+    assert buf[16224:16240] == nonce_16b
 
     # Inject 256-bit Merkle-Damgard midstate into the final 144 bytes (3 SHA-256 blocks)
     h_mid = sha256_midstate(bytes(buf))
     buf.extend(pack_samples_100b(h_mid))
     buf.extend(tail_44b)
-    assert len(buf) == 40976
+    assert len(buf) == 16400
     return bytes(buf)
 
 
@@ -1034,7 +1118,7 @@ def main():
         f.write(polyglot)
     shutil.copyfile(pdf_path, nes_path)
 
-    print(f"Built 40,976-byte PDF + NES SHA-256 hashquine:")
+    print(f"Built 16,400-byte PDF + NES SHA-256 hashquine:")
     print(f"  {digest}  hashquine.pdf")
     print(f"  {digest}  hashquine.nes")
 

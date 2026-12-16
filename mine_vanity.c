@@ -1,12 +1,12 @@
 /*
  * mine_vanity.c — Multi-threaded 8-lane AVX2 SIMD SHA-256 vanity nonce miner
- * for the 40,976-byte PDF + NES NROM-256 hashquine (`build_hashquine.py`).
+ * for the 16,400-byte PDF + NES NROM-128 hashquine (`build_hashquine.py`).
  *
  * Because the 16-byte ASCII nonce `/V(################)` sits at word-aligned
- * offsets 40,800..40,815 (W[8..11] of Block 637, immediately before the 256-bit
- * Merkle-Damgard midstate injection boundary at byte 40,832), each candidate
- * requires only 4 SHA-256 block compressions (Block 637 + Blocks 638..640, with
- * Block 640 pre-scheduled).
+ * offsets 16,224..16,239 (W[8..11] of Block 253, immediately before the 256-bit
+ * Merkle-Damgard midstate injection boundary at byte 16,256), each candidate
+ * requires only 4 SHA-256 block compressions (Block 253 + Blocks 254..256, with
+ * Block 256 pre-scheduled).
  *
  * Build & run:
  *   gcc -O3 -mavx2 -march=native -pthread mine_vanity.c -o mine_vanity
@@ -105,10 +105,10 @@ static inline void avx2_compress_const_h0(__m256i h[8], const uint32_t kw[64]) {
     h[0] = VADD(h[0], VADD(t1, t2));
 }
 
-static uint32_t G_H637[8];
-static uint32_t G_B637_W[16];
-static uint32_t G_B639_TAIL[7];
-static uint32_t G_KW640[64];
+static uint32_t G_H253[8];
+static uint32_t G_B253_W[16];
+static uint32_t G_B255_TAIL[7];
+static uint32_t G_KW256[64];
 
 static void precompute_kw(uint32_t kw[64], const uint8_t blk[64]) {
     uint32_t w[64];
@@ -146,9 +146,9 @@ static void *worker_fn(void *argp) {
 
     while (!G_FOUND) {
         __m256i h[8], w[16];
-        for (int i = 0; i < 8; i++) h[i] = VSET1(G_H637[i]);
-        for (int i = 0; i < 8; i++) w[i] = VSET1(G_B637_W[i]);
-        for (int i = 12; i < 16; i++) w[i] = VSET1(G_B637_W[i]);
+        for (int i = 0; i < 8; i++) h[i] = VSET1(G_H253[i]);
+        for (int i = 0; i < 8; i++) w[i] = VSET1(G_B253_W[i]);
+        for (int i = 12; i < 16; i++) w[i] = VSET1(G_B253_W[i]);
 
         uint32_t nw0[8], nw1[8], nw2[8], nw3[8];
         for (int lane = 0; lane < 8; lane++) {
@@ -184,10 +184,10 @@ static void *worker_fn(void *argp) {
         avx2_compress_dynamic(h, w);
 
         for (int k = 0; k < 9; k++) w[k] = PACK16(s[6 + 2*k], s[7 + 2*k]);
-        for (int k = 0; k < 7; k++) w[9 + k] = VSET1(G_B639_TAIL[k]);
+        for (int k = 0; k < 7; k++) w[9 + k] = VSET1(G_B255_TAIL[k]);
         avx2_compress_dynamic(h, w);
 
-        avx2_compress_const_h0(h, G_KW640);
+        avx2_compress_const_h0(h, G_KW256);
 
         __m256i cmp = _mm256_cmpeq_epi32(VAND(h[0], mask28), targ28);
         int hit = _mm256_movemask_epi8(cmp);
@@ -212,33 +212,33 @@ static void *worker_fn(void *argp) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) { fprintf(stderr, "Usage: %s <polyglot_40976_path> [hex7_prefix]\n", argv[0]); return 1; }
+    if (argc < 2) { fprintf(stderr, "Usage: %s <polyglot_16400_path> [hex7_prefix]\n", argv[0]); return 1; }
     uint32_t target_hi28 = 0x5EAF00D0u;
     if (argc >= 3) target_hi28 = (uint32_t)strtoul(argv[2], NULL, 16) << 4;
 
     FILE *f = fopen(argv[1], "rb");
     assert(f);
-    uint8_t *buf = (uint8_t*)malloc(41024);
-    size_t n = fread(buf, 1, 40976, f);
+    uint8_t *buf = (uint8_t*)malloc(16448);
+    size_t n = fread(buf, 1, 16400, f);
     fclose(f);
-    assert(n == 40976);
+    assert(n == 16400);
 
     uint32_t h[8] = {
         0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
         0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
     };
-    for (int off = 0; off < 40768; off += 64) sha256_compress_scalar(h, buf + off);
-    memcpy(G_H637, h, sizeof(h));
+    for (int off = 0; off < 16192; off += 64) sha256_compress_scalar(h, buf + off);
+    memcpy(G_H253, h, sizeof(h));
 
-    for (int i = 0; i < 16; i++) { uint32_t v; memcpy(&v, buf + 40768 + 4*i, 4); G_B637_W[i] = bswap32(v); }
-    for (int i = 0; i < 7; i++)  { uint32_t v; memcpy(&v, buf + 40932 + 4*i, 4); G_B639_TAIL[i] = bswap32(v); }
+    for (int i = 0; i < 16; i++) { uint32_t v; memcpy(&v, buf + 16192 + 4*i, 4); G_B253_W[i] = bswap32(v); }
+    for (int i = 0; i < 7; i++)  { uint32_t v; memcpy(&v, buf + 16356 + 4*i, 4); G_B255_TAIL[i] = bswap32(v); }
 
-    memset(buf + 40976, 0, 48);
-    buf[40976] = 0x80;
-    uint64_t bitlen = 40976ULL * 8ULL;
-    for (int i = 0; i < 8; i++) buf[41023 - i] = (uint8_t)(bitlen >> (8*i));
+    memset(buf + 16400, 0, 48);
+    buf[16400] = 0x80;
+    uint64_t bitlen = 16400ULL * 8ULL;
+    for (int i = 0; i < 8; i++) buf[16447 - i] = (uint8_t)(bitlen >> (8*i));
 
-    precompute_kw(G_KW640, buf + 40960);
+    precompute_kw(G_KW256, buf + 16384);
 
     G_FOUND = 0;
     memset(G_COUNTS, 0, sizeof(G_COUNTS));
@@ -270,27 +270,27 @@ int main(int argc, char **argv) {
     nonce_ascii[16] = '\0';
 
     /* End-to-end scalar full-file verification of winning nonce */
-    memcpy(buf + 40800, nonce_ascii, 16);
+    memcpy(buf + 16224, nonce_ascii, 16);
     uint32_t hv[8];
-    memcpy(hv, G_H637, sizeof(hv));
-    sha256_compress_scalar(hv, buf + 40768);
+    memcpy(hv, G_H253, sizeof(hv));
+    sha256_compress_scalar(hv, buf + 16192);
     uint16_t s24[24];
     for (int i = 0; i < 8; i++) {
         s24[3*i + 0] = (uint16_t)(((hv[i] >> 21) & 0x7FFu) << 5);
         s24[3*i + 1] = (uint16_t)(((hv[i] >> 10) & 0x7FFu) << 5);
         s24[3*i + 2] = (uint16_t)(( hv[i]        & 0x3FFu) << 6);
     }
-    buf[40832] = 0; buf[40833] = 0;
+    buf[16256] = 0; buf[16257] = 0;
     for (int j = 0; j < 24; j++) {
-        buf[40834 + 2*j]     = (uint8_t)(s24[j] >> 8);
-        buf[40834 + 2*j + 1] = (uint8_t)(s24[j] & 0xFF);
+        buf[16258 + 2*j]     = (uint8_t)(s24[j] >> 8);
+        buf[16258 + 2*j + 1] = (uint8_t)(s24[j] & 0xFF);
     }
-    buf[40882] = 0xFF; buf[40883] = 0xFF;
+    buf[16306] = 0xFF; buf[16307] = 0xFF;
     for (int j = 0; j < 24; j++) {
-        buf[40884 + 2*j]     = (uint8_t)(s24[j] >> 8);
-        buf[40884 + 2*j + 1] = (uint8_t)(s24[j] & 0xFF);
+        buf[16308 + 2*j]     = (uint8_t)(s24[j] >> 8);
+        buf[16308 + 2*j + 1] = (uint8_t)(s24[j] & 0xFF);
     }
-    for (int off = 40832; off < 41024; off += 64) sha256_compress_scalar(hv, buf + off);
+    for (int off = 16256; off < 16448; off += 64) sha256_compress_scalar(hv, buf + off);
     assert((hv[0] & 0xFFFFFFF0u) == target_hi28);
 
     fprintf(stderr, "FOUND %07x vanity nonce in %.2fs (%llu trials, %.2f M/s): %s\n",

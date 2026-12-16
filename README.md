@@ -2,15 +2,15 @@
 
 hello there you don't need any sort of hash attack to make this. thanx to my close friend gemini carbon for making this happen
 
-[link to raw file, 40976 bytes](https://raw.githubusercontent.com/patrickxia/hashquine/main/hashquine.pdf)
+[link to raw file, 16400 bytes](https://raw.githubusercontent.com/patrickxia/hashquine/main/hashquine.pdf)
 
 ![PDF rendered in Google Chrome](screenshot_pdf.png)
 ![NES ROM booted on MOS 6502 + 2C02 PPU](screenshot_nes.png)
 
 ```text
 $ sha256sum hashquine.pdf hashquine.nes
-5eaf00dcff3224f147b11f9d7fbd29c93c688695c29c013671f5162d21e2a1a7  hashquine.pdf
-5eaf00dcff3224f147b11f9d7fbd29c93c688695c29c013671f5162d21e2a1a7  hashquine.nes
+5eaf00d371769877e22d34f40409ad86a341b858485240f9924ac336a0922598  hashquine.pdf
+5eaf00d371769877e22d34f40409ad86a341b858485240f9924ac336a0922598  hashquine.nes
 ```
 
 a recent [hacker news post](https://news.ycombinator.com/item?id=50845839) had a comment indicating "how broken" MD5 is by linking an example polyglot PDF and NES ROM that contained its own hash (which starts with 5EAF00D). from this result you might think that MD5 is "totally broken". you'd be wrong in two ways: one, because of the result here, but two, because there is currently no published tractable preimage attack on MD5.
@@ -19,11 +19,13 @@ we reproduce that file with SHA256, which is supposedly not broken. the key insi
 
 I was wondering if gemini could one-shot this. spoiler alert: it can, in less time than a World Cup final.
 
-a keen observer will note that the old md5 pdf hashquine used a chosen-prefix attack that doesn't work for sha256sum. that is correct, but we don't need it. also the github preview times out on rendering the pdf. lame.
+a keen observer will note that the old md5 pdf hashquine used a chosen-prefix attack that doesn't work for sha256sum. that is correct, but we don't need it. 
+
+this has been updated by a new version so the github preview renders. carbon also shrunk it so that it fits into the smallest iNES ROM size.
 
 ## How it works
 
-everything from this point on is auto-generated slop
+everything from this point on is auto-generated slop from the original release (so the offsets are wrong)
 
 - **Polyglot layout:** Bytes `0..15` are a Mapper 0 (NROM-256) iNES header; `%PDF-1.7` starts at byte `16` (`$8000` in PRG-ROM). 16-byte whitespace absorbers before each PDF object and `xref` let both `0`-based (Poppler/Ghostscript) and `%PDF`-relative (`+16`, PDFium/QPDF) parsers resolve cleanly without warnings.
 - **Merkle–Damgård midstate injection:** The SHA-256 state after the first `638` blocks (`40,832` bytes) is packed into a 100-byte, 25-channel guard-banded `/FunctionType 0` sample stream at bytes `40,832..40,931`, which simultaneously maps into NES CHR-ROM at PPU `$1F70..$1FD3`.
