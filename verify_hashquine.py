@@ -661,8 +661,8 @@ def main():
         assert pdfjs_sha == true_sha, f"PDF.js mismatch: {pdfjs_sha} != {true_sha}"
         if shutil.which("node"):
             t_uncached = verify_pdfjs_uncached_speed(pdf_path)
-            print(f"      PDF.js uncached CSP JS-fallback speed       : {t_uncached:.2f}s (< 15s budget)")
-            assert t_uncached < 15.0, f"Uncached PDF.js too slow ({t_uncached:.2f}s >= 15.0s)"
+            print(f"      PDF.js uncached CSP JS-fallback speed       : {t_uncached:.2f}s (< 4s budget)")
+            assert t_uncached < 4.0, f"Uncached PDF.js too slow ({t_uncached:.2f}s >= 4.0s)"
 
     # 5. Verify real Google Chrome (native PDFium under Xvfb)
     chrome_png = os.path.join(out_img_dir, "pdf_chrome.png")

@@ -9,8 +9,8 @@ hello there you don't need any sort of hash attack to make this. thanx to my clo
 
 ```text
 $ sha256sum hashquine.pdf hashquine.nes
-5eaf00d371769877e22d34f40409ad86a341b858485240f9924ac336a0922598  hashquine.pdf
-5eaf00d371769877e22d34f40409ad86a341b858485240f9924ac336a0922598  hashquine.nes
+5eaf00d92f9fd19628c146e94fd7c5329805bfb48a21b72b75fa25e68f1426c3  hashquine.pdf
+5eaf00d92f9fd19628c146e94fd7c5329805bfb48a21b72b75fa25e68f1426c3  hashquine.nes
 ```
 
 a recent [hacker news post](https://news.ycombinator.com/item?id=50845839) had a comment indicating "how broken" MD5 is by linking an example polyglot PDF and NES ROM that contained its own hash (which starts with 5EAF00D). from this result you might think that MD5 is "totally broken". you'd be wrong in two ways: one, because of the result here, but two, because there is currently no published tractable preimage attack on MD5.

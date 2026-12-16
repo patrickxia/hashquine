@@ -2,18 +2,19 @@
 """
 build_hashquine.py — Builds a 16,400-byte PDF 1.7 + NES ROM (Mapper 0 NROM-128
 with 8 KB CHR-RAM) SHA-256 (`sha256sum`) polyglot hashquine with `5eaf00d`
-vanity prefix, optimized for fast rendering across GitHub's CSP-restricted
-uncached PDF.js fallback (~11s vs ~29s/80s), cached/Wasm PDF.js (~0.4-2.2s),
-Google Chrome (PDFium, ~5s), Ghostscript (~3.3s), Poppler (~4.2s), and NES (~50 frames).
+vanity prefix, optimized for instant desktop & mobile rendering across GitHub's
+CSP-restricted uncached PDF.js fallback (~1.7s vs ~80s), cached/Wasm PDF.js
+(<1s), Poppler (~3.5s), Google Chrome (PDFium, ~5s), Ghostscript, and NES (~50 frames).
 
 Architecture (16,400 bytes = 16 B iNES header + 16,384 B PRG-ROM + 0 B CHR-ROM):
   * Bytes     0 ..    15 : iNES 1.0 header (Mapper 0 NROM-128: 16 KB PRG, 8 KB CHR-RAM)
-  * Bytes    16 .. 11368 : PDF 1.7 document, 16-byte whitespace offset absorbers,
+  * Bytes    16 ..  8460 : PDF 1.7 document, 16-byte whitespace offset absorbers,
                            Flate-compressed fused-carry [lo, hi] 16-bit-limb 3-block
-                           SHA-256 /FunctionType 4 + 448-segment 7-segment hex decoder,
-                           and 7 cm-multiplexed 64-knot /ShadingType 2 objects hitting
-                           PDF.js's localShadingPatternCache while aligning 4:1 with
-                           Chrome PDFium's 256-entry axial shading LUT
+                           SHA-256 /FunctionType 4 outputting all 7 segments of each
+                           hex digit simultaneously as a 7-bit Gray-coded RGB pixel,
+                           ONE single 64-knot /ShadingType 2 object (/S0, 840 total
+                           PDF.js evaluations + 4:1 Chrome PDFium 256-LUT alignment),
+                           and a pure PDF 1.4 blend-mode optical bit-slicer
   * Bytes 13082 .. 15431 : Compact MOS 6502 3-block SHA-256 + 1bpp-to-2bpp CHR-RAM
                            font unpacker + 2C02 PPU display engine ($F30A..$FC37)
   * Bytes 15550 .. 16255 : Polyglot-aligned PDF xref, trailer, and `5 0 obj`
@@ -33,7 +34,7 @@ import struct
 import sys
 import zlib
 
-DEFAULT_NONCE = b"MBDJOABAAAAAAABA"
+DEFAULT_NONCE = b"JHPKJOBAAAAAAAAA"
 
 K_SHA256 = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -240,46 +241,40 @@ def emit_round_wt_on_top(kt: int) -> str:
     ] if x)
     return f"{t1_ops} {ROUND_A_AND_SHIFT}"
 
-def split_dyn_lh_32() -> tuple[str, str, str]:
-    h1 = [" ".join(ps_get_word_lh(23) for _ in range(8))]
-    h2 = []
-    sched_step = " ".join([
-        f"{2*23 + 1} index {2*14 + 1 + 1} index add",
-        sigma_lo(22, 1, s0_TERMS), "add",
-        sigma_lo(9,  1, s1_TERMS), "add",
-        "dup 65535 and exch 65536 idiv",
-        f"{2*23 + 2} index add {2*14 + 2} index add",
-        sigma_hi(22, 2, s0_TERMS), "add",
-        sigma_hi(9,  2, s1_TERMS), "add",
-        "65535 and",
-        "2 copy 20 2 roll 52 -2 roll pop pop",
-    ])
-    for t in range(64):
-        if t < 16:
-            op = f"{ps_get_word_lh(23 - t)} {emit_round_wt_on_top(K_SHA256[t])}"
-        else:
-            op = f"{sched_step} {emit_round_wt_on_top(K_SHA256[t])}"
-        (h1 if t < 32 else h2).append(op)
-    pop_w = "48 16 roll " + ("pop " * 32)
-    add_h = " ".join(f"{32 - 2*k} -2 roll 18 -2 roll {ps_add32_top()}" for k in range(8))
-    return " ".join(h1), " ".join(h2), f"{pop_w} {add_h}"
+def gray2(b0: int, b1: int) -> int:
+    return {(0, 0): 0, (0, 1): 1, (1, 1): 2, (1, 0): 3}[(b0, b1)]
 
-def split_const_lh_32(block_64b: bytes) -> tuple[str, str]:
-    w = list(struct.unpack(">16I", block_64b))
-    for t in range(16, 64):
-        s0 = (((w[t - 15] >> 7) | (w[t - 15] << 25)) ^ ((w[t - 15] >> 18) | (w[t - 15] << 14)) ^ (w[t - 15] >> 3)) & 0xFFFFFFFF
-        s1 = (((w[t - 2] >> 17) | (w[t - 2] << 15)) ^ ((w[t - 2] >> 19) | (w[t - 2] << 13)) ^ (w[t - 2] >> 10)) & 0xFFFFFFFF
-        w.append((w[t - 16] + s0 + w[t - 7] + s1) & 0xFFFFFFFF)
-    h1 = [" ".join(ps_get_word_lh(7) for _ in range(8))]
-    h2 = []
-    for t in range(64):
-        kw = (K_SHA256[t] + w[t]) & 0xFFFFFFFF
-        (h1 if t < 32 else h2).append(emit_round_const_kw(kw))
-    add_h = " ".join(f"{32 - 2*k} -2 roll 18 -2 roll {ps_add32_top()}" for k in range(8))
-    h2.append(add_h)
-    return " ".join(h1), " ".join(h2)
+def gray3(b0: int, b1: int, b2: int) -> int:
+    return {
+        (0, 0, 0): 0, (0, 0, 1): 1, (0, 1, 1): 2, (0, 1, 0): 3,
+        (1, 1, 0): 4, (1, 1, 1): 5, (1, 0, 1): 6, (1, 0, 0): 7,
+    }[(b0, b1, b2)]
 
-def compile_3block_448seg_ps(tail_44b: bytes) -> str:
+# 7-bit Gray-coded RGB output per hex digit d = 0..15:
+#   R (4 levels {1,3,5,7}/8)  encodes (seg 0, seg 1)
+#   B (4 levels {1,3,5,7}/8)  encodes (seg 2, seg 3)
+#   G (8 levels {1..15}/16)   encodes (seg 4, seg 5, seg 6)
+DIGIT_GRAY_RGB = []
+for _d in range(16):
+    _m = SEG7_HEX[_d]
+    _b = [(_m >> i) & 1 for i in range(7)]
+    DIGIT_GRAY_RGB.append((
+        (2 * gray2(_b[0], _b[1]) + 1) / 8.0,
+        (2 * gray3(_b[4], _b[5], _b[6]) + 1) / 16.0,
+        (2 * gray2(_b[2], _b[3]) + 1) / 8.0,
+    ))
+
+SEG_BM_SPEC = {
+    0: (0, 0),  # a: top horiz        -> R, 0 folds
+    1: (0, 1),  # b: upper-right vert -> R, 1 fold
+    2: (2, 0),  # c: lower-right vert -> B, 0 folds
+    3: (2, 1),  # d: bottom horiz     -> B, 1 fold
+    4: (1, 0),  # e: lower-left vert  -> G, 0 folds
+    5: (1, 1),  # f: upper-left vert  -> G, 1 fold
+    6: (1, 2),  # g: middle horiz     -> G, 2 folds
+}
+
+def compile_1shading_64char_ps(tail_44b: bytes) -> str:
     assert len(tail_44b) == 44
     conv = []
     for k in range(23, -1, -1):
@@ -287,7 +282,7 @@ def compile_3block_448seg_ps(tail_44b: bytes) -> str:
             conv.append("1023.984375 mul 0.5 add cvi 64 mul 25 1 roll")
         else:
             conv.append("2047.96875 mul 0.5 add cvi 32 mul 25 1 roll")
-    conv.append("449 mul 0.5 add cvi 25 1 roll")
+    conv.append("63 mul 0.5 add cvi 25 1 roll")
 
     build_254 = []
     pushed = 0
@@ -305,8 +300,28 @@ def compile_3block_448seg_ps(tail_44b: bytes) -> str:
             pushed += 1
     build_254.append("72 48 roll " + ("pop " * 24))
 
-    dyn_h1, dyn_h2, dyn_tail = split_dyn_lh_32()
+    chunks_dyn = [" ".join(ps_get_word_lh(23) for _ in range(8))]
+    sched_step = " ".join([
+        f"{2*23 + 1} index {2*14 + 1 + 1} index add",
+        sigma_lo(22, 1, s0_TERMS), "add",
+        sigma_lo(9,  1, s1_TERMS), "add",
+        "dup 65535 and exch 65536 idiv",
+        f"{2*23 + 2} index add {2*14 + 2} index add",
+        sigma_hi(22, 2, s0_TERMS), "add",
+        sigma_hi(9,  2, s1_TERMS), "add",
+        "65535 and",
+        "2 copy 20 2 roll 52 -2 roll pop pop",
+    ])
+    for t in range(64):
+        if t < 16:
+            chunks_dyn.append(f"{ps_get_word_lh(23 - t)} {emit_round_wt_on_top(K_SHA256[t])}")
+        else:
+            chunks_dyn.append(f"{sched_step} {emit_round_wt_on_top(K_SHA256[t])}")
+    dyn_rounds = " ".join(chunks_dyn)
     pop_w = "48 16 roll " + ("pop " * 32)
+    add_h = " ".join(f"{32 - 2*k} -2 roll 18 -2 roll {ps_add32_top()}" for k in range(8))
+    dyn_tail = f"{pop_w} {add_h}"
+
     extract_s6_23 = []
     p2 = 0
     for i in range(2, 8):
@@ -318,15 +333,22 @@ def compile_3block_448seg_ps(tail_44b: bytes) -> str:
     const_14_lh = []
     for k in range(0, 14, 2):
         const_14_lh.extend([str(raw_14[k + 1]), str(raw_14[k])])
-    add_h = " ".join(f"{32 - 2*k} -2 roll 18 -2 roll {ps_add32_top()}" for k in range(8))
-    b254_to_255 = " ".join([pop_w, " ".join(extract_s6_23), swap_9_pairs, "50 18 roll", add_h, "34 16 roll", " ".join(const_14_lh)])
 
     blk256 = tail_44b[28:44] + b"\x80" + (b"\x00" * 39) + struct.pack(">Q", 16400 * 8)
-    c256_h1, c256_h2 = split_const_lh_32(blk256)
+    w256 = list(struct.unpack(">16I", blk256))
+    for t in range(16, 64):
+        s0 = (((w256[t - 15] >> 7) | (w256[t - 15] << 25)) ^ ((w256[t - 15] >> 18) | (w256[t - 15] << 14)) ^ (w256[t - 15] >> 3)) & 0xFFFFFFFF
+        s1 = (((w256[t - 2] >> 17) | (w256[t - 2] << 15)) ^ ((w256[t - 2] >> 19) | (w256[t - 2] << 13)) ^ (w256[t - 2] >> 10)) & 0xFFFFFFFF
+        w256.append((w256[t - 16] + s0 + w256[t - 7] + s1) & 0xFFFFFFFF)
+    chunks_c = [" ".join(ps_get_word_lh(7) for _ in range(8))]
+    for t in range(64):
+        chunks_c.append(emit_round_const_kw((K_SHA256[t] + w256[t]) & 0xFFFFFFFF))
+    chunks_c.append(add_h)
+    const_256 = " ".join(chunks_c)
 
     def limb_depth(be_limb: int) -> int:
         w = be_limb // 2
-        return (16 - 2 * w) if (be_limb % 2 == 0) else (17 - 2 * w)
+        return (15 - 2 * w) if (be_limb % 2 == 0) else (16 - 2 * w)
 
     def limb_tree(lo: int, hi: int) -> str:
         if lo == hi:
@@ -334,44 +356,37 @@ def compile_3block_448seg_ps(tail_44b: bytes) -> str:
         mid = (lo + hi) // 2
         return f"dup {mid + 1} lt {{ {limb_tree(lo, mid)} }} {{ {limb_tree(mid + 1, hi)} }} ifelse"
 
-    seg_to_pow2 = (
-        "dup 3 lt { dup 1 lt { pop 1 } { 1 eq { 2 } { 4 } ifelse } ifelse } "
-        "{ dup 5 lt { 3 eq { 8 } { 16 } ifelse } { 5 eq { 32 } { 64 } ifelse } ifelse } ifelse"
-    )
-
-    def seg_tree(lo: int, hi: int) -> str:
-        if lo == hi:
-            return f"pop {SEG7_HEX[lo]} exch idiv 1 and"
-        mid = (lo + hi) // 2
-        return f"dup {mid + 1} lt {{ {seg_tree(lo, mid)} }} {{ {seg_tree(mid + 1, hi)} }} ifelse"
-
     nib_extract = (
         "exch 3 and dup 2 lt { 0 eq { 4096 idiv } { 256 idiv } ifelse } "
         "{ 2 eq { 16 idiv } { 0 add } ifelse } ifelse 15 and"
     )
 
+    def rgb_tree(lo: int, hi: int) -> str:
+        if lo == hi:
+            r_v, g_v, b_v = DIGIT_GRAY_RGB[lo]
+            return f"pop {r_v:g} {g_v:g} {b_v:g}"
+        mid = (lo + hi) // 2
+        return f"dup {mid + 1} lt {{ {rgb_tree(lo, mid)} }} {{ {rgb_tree(mid + 1, hi)} }} ifelse"
+
     epilogue = " ".join([
-        "16 index 1 sub dup 7 mod",
-        seg_to_pow2,
-        "exch 7 idiv",
-        "dup 4 idiv",
+        "16 index dup 4 idiv",
         limb_tree(0, 15),
         nib_extract,
-        "19 2 roll " + ("pop " * 17),
-        seg_tree(0, 15),
-        "1 eq { 0.06 0.09 0.16 } { 0.925 0.938 0.968 } ifelse",
+        "18 1 roll " + ("pop " * 17),
+        rgb_tree(0, 15),
     ])
 
-    # 6-stage balanced early-exit (`slot == 0` skips all 192 SHA-256 rounds in 6 branches,
-    # while keeping every jump < 33 KB for Ghostscript's 16-bit Type 4 jump offset):
-    z65 = "0 " * 65
-    st1 = f"24 index 449 mul 0.5 lt {{ {'pop '*25} {z65} }} {{ {' '.join(conv)} {' '.join(build_254)} {dyn_h1} }} ifelse"
-    st2 = f"64 index 0 eq {{ {'pop '*16} }} {{ {dyn_h2} {b254_to_255} }} ifelse"
-    st3 = f"48 index 0 eq {{ {'0 '*16} }} {{ {dyn_h1} }} ifelse"
-    st4 = f"64 index 0 eq {{ {'pop '*48} }} {{ {dyn_h2} {dyn_tail} }} ifelse"
-    st5 = f"16 index 0 eq {{ {'0 '*16} }} {{ {c256_h1} }} ifelse"
-    st6 = f"32 index 0 eq {{ {'pop '*33} 0.955 0.965 0.988 }} {{ {c256_h2} {epilogue} }} ifelse"
-    return "{ " + " ".join((st1, st2, st3, st4, st5, st6)) + " }"
+    parts = [
+        " ".join(conv),
+        " ".join(build_254),
+        dyn_rounds,
+        " ".join([pop_w, " ".join(extract_s6_23), swap_9_pairs, "50 18 roll", add_h, "34 16 roll", " ".join(const_14_lh)]),
+        dyn_rounds,
+        dyn_tail,
+        const_256,
+        epilogue,
+    ]
+    return "{ " + " ".join(parts) + " }"
 
 
 # =============================================================================
@@ -906,39 +921,41 @@ def build_nes_prg_f30a() -> bytes:
 # 4. Exact 16,400-Byte PDF 1.7 + NES NROM-128 Polyglot Builder
 # =============================================================================
 
-def make_vert_early_knots() -> tuple[list, str, str]:
+def emit_decode_region(clip_re_cmds: str, bound_re: str, tx: float, seg_i: int) -> str:
     """
-    Build 96-knot vertical shading grid (64 active bars + 32 `"0 0"` early-exit
-    center-gap knots covering the 10-pt masked whitespace between left [3,6] and
-    right [16,19] vertical bars), saving ~27% of all vertical shading evaluations
-    while keeping >= 0.84 pt guard across both exact engines and Chrome's 256-LUT.
+    Slice 1 bit (`seg_i` in 0..6) out of `/S0`'s 7-bit Gray-coded RGB output using
+    standard PDF 1.4 blend modes (`/Multiply`, `/Difference` tent folds,
+    `/ColorBurn` + `/ColorDodge` thresholding, `/Color` luminance broadcast, and
+    `/Screen` palette mapping).
     """
-    L = 704.0
-    reqs = []
-    for c in range(32):
-        for lo, hi in ((3.0, 6.0), (16.0, 19.0)):
-            x0, x1 = 22 * c + lo, 22 * c + hi
-            t0 = min(x0 / L, int((x0 / L) * 255) / 256.0)
-            t1 = max(x1 / L, int((x1 / L) * 255) / 256.0)
-            reqs.append((t0, t1))
-    cur_t = 0.0
-    knots = []
-    pad = 0.0012
-    for idx, (t0, t1) in enumerate(reqs):
-        a0 = max(cur_t, t0 - pad)
-        a1 = min(1.0 if idx == 63 else reqs[idx + 1][0] - pad, t1 + pad)
-        if a0 - cur_t >= 0.0055:
-            knots.append((cur_t, a0, None))
-            cur_t = a0
-        knots.append((cur_t, a1, idx))
-        cur_t = a1
-    if 1.0 - cur_t >= 0.0055:
-        knots.append((cur_t, 1.0, None))
+    chan, folds = SEG_BM_SPEC[seg_i]
+    vec = lambda v: f"{v if chan == 0 else 0:g} {v if chan == 1 else 0:g} {v if chan == 2 else 0:g}"
+    lines = [
+        f"q {clip_re_cmds} W n",
+        f"q 2 0 0 1 {tx:g} 0 cm /BMN gs /S0 sh Q",
+        f"/BMM gs {vec(1)} rg {bound_re} f",
+    ]
+    if folds == 0:
+        lines.append(f"/BMD gs {vec(1)} rg {bound_re} f")
+        s_burn = 0.50
+    elif folds == 1:
+        lines.append(f"/BMD gs {vec(0.5)} rg {bound_re} f")
+        s_burn = 0.75
     else:
-        knots[-1] = (knots[-1][0], 1.0, knots[-1][2])
-    bnds_str = " ".join(f"{k[0]:.3f}".lstrip("0").rstrip("0") for k in knots[1:])
-    fns_str  = " ".join(["5 0 R"] * len(knots))
-    return knots, fns_str, bnds_str
+        lines.append(f"/BMD gs {vec(0.5)} rg {bound_re} f")
+        lines.append(f"/BMD gs {vec(0.25)} rg {bound_re} f")
+        s_burn = 0.875
+    burn_rgb = f"{s_burn if chan == 0 else 1:g} {s_burn if chan == 1 else 1:g} {s_burn if chan == 2 else 1:g}"
+    lines.extend([
+        f"/BMB gs {burn_rgb} rg {bound_re} f",
+        f"/BMG gs .96 .96 .96 rg {bound_re} f",
+        f"/BMC gs .5 .5 .5 rg {bound_re} f",
+        f"/BMG gs .97 .97 .97 rg {bound_re} f",
+        f"/BMM gs .92 .932 .962 rg {bound_re} f",
+        f"/BMS gs .06 .09 .16 rg {bound_re} f",
+        "Q",
+    ])
+    return "\n".join(lines)
 
 
 def build_polyglot(nonce_16b: bytes = DEFAULT_NONCE) -> bytes:
@@ -949,11 +966,10 @@ def build_polyglot(nonce_16b: bytes = DEFAULT_NONCE) -> bytes:
     tail_44b = f"endstream endobj\nstartxref\n{XREF_POS}\n%%EOF".encode() + b"\n\xf30\xf3%\xf3"
     assert len(tail_44b) == 44
 
-    ps_src = compile_3block_448seg_ps(tail_44b)
+    ps_src = compile_1shading_64char_ps(tail_44b)
     ps_comp = zlib.compress(ps_src.encode(), 9)
 
     cmds = [
-        "/G gs",
         "0.09 0.11 0.17 rg 0 0 760 220 re f",
         "0.22 0.27 0.38 RG 1.5 w 14 14 732 192 re S",
         "0.955 0.965 0.988 rg 22 42 716 106 re f",
@@ -963,57 +979,38 @@ def build_polyglot(nonce_16b: bytes = DEFAULT_NONCE) -> bytes:
         "BT /F2 8.8 Tf 0.45 0.52 0.64 rg 24 24 Td (Computed dynamically at render time from 256-bit Merkle-Damgard midstate + 3 SHA-256 blocks in 16-bit limbs) Tj ET",
     ]
 
-    # Pack all 10 display bands (448 segments) into 7 /ShadingType 2 objects (/S0../S6):
-    #   * /S0../S2 each multiplex 2 horizontal bands via `2 0 0 1 {28,-676} 0 cm`
-    #     (reusing PDF.js's `localShadingPatternCache` + `(4*i - 0.5)/256` Chrome LUT alignment)
-    #   * /S3../S6 render the 4 vertical bands with 32 `"0 0"` early-exit center-gap knots
+    # ONE single 64-knot /ShadingType 2 object (/S0) for ALL 64 hex digits & ALL 448 segments!
+    #   * PDF.js caches /S0 in `localShadingPatternCache` after 1st draw -> 840 SHA-256 calls total!
+    #   * 64 knots align 4:1 with Chrome PDFium's 256-entry axial LUT, and `tx +- 6.5` samples
+    #     every horizontal, left-vertical, and right-vertical bar at the exact center of its knot.
     fns_64  = " ".join(["5 0 R"] * 64)
     bnds_64 = " ".join(f"{(4*i - 0.5)/256:.5f}".lstrip("0").rstrip("0") for i in range(1, 64))
-    v_knots, fns_v, bnds_v = make_vert_early_knots()
+    enc_64  = " ".join(f"{d} {d}" for d in range(64))
+    sh_dict = (
+        f"/S0<</ShadingType 2/ColorSpace 7 0 R/Coords[0 0 704 0]"
+        f"/Function<</FunctionType 3/Domain[0 1]/Functions[{fns_64}]/Bounds[{bnds_64}]/Encode[{enc_64}]>>>>"
+    )
 
-    horiz_bands = [
-        (0, int(PDF_ROW_BY[0]) + 27, 0),
-        (0, int(PDF_ROW_BY[0]) + 13, 6),
-        (0, int(PDF_ROW_BY[0]) - 1,  3),
-        (1, int(PDF_ROW_BY[1]) + 27, 0),
-        (1, int(PDF_ROW_BY[1]) + 13, 6),
-        (1, int(PDF_ROW_BY[1]) - 1,  3),
-    ]
+    # Oversize blend rects by +-1 pt vertically so anti-aliased subpixel borders
+    # sit strictly under the opaque `/BM /Normal` off-white separator strips below.
+    for row_2 in range(2):
+        by = int(PDF_ROW_BY[row_2])
+        tx = 28 if row_2 == 0 else -676
+        for seg_i, y0 in ((0, by + 27), (6, by + 13), (3, by - 1)):
+            bre = f"30 {y0 - 1} 700 5 re"
+            cmds.append(emit_decode_region(bre, bre, tx, seg_i))
+        for seg_L, seg_R, y0 in ((5, 1, by + 17), (4, 2, by + 3)):
+            bre = f"30 {y0 - 1} 700 11 re"
+            cmds.append(emit_decode_region(bre, bre, tx - 6.5, seg_L))
+            r_clips = " ".join(f"{28 + 22*c + 14} {y0 - 1} 7 11 re" for c in range(32))
+            cmds.append(emit_decode_region(r_clips, bre, tx + 6.5, seg_R))
 
-    sh_dicts = []
-    for pair_idx in range(3):
-        enc = []
-        for half in range(2):
-            r2, y0, seg_i = horiz_bands[2 * pair_idx + half]
-            for col_32 in range(32):
-                slot = (r2 * 32 + col_32) * 7 + seg_i + 1
-                enc.append(f"{slot} {slot}")
-            tx = 28 if half == 0 else -676
-            cmds.append(f"q 30 {y0} 700 3 re W n 2 0 0 1 {tx} 0 cm /S{pair_idx} sh Q")
-        sh_dicts.append(
-            f"/S{pair_idx}<</ShadingType 2/ColorSpace 7 0 R/Coords 10 0 R"
-            f"/Function<</FunctionType 3/Domain[0 1]/Functions 8 0 R/Bounds 9 0 R/Encode[{' '.join(enc)}]>>>>"
-        )
-
-    vert_bands = [
-        (0, int(PDF_ROW_BY[0]) + 17, (5, 1)),
-        (0, int(PDF_ROW_BY[0]) + 3,  (4, 2)),
-        (1, int(PDF_ROW_BY[1]) + 17, (5, 1)),
-        (1, int(PDF_ROW_BY[1]) + 3,  (4, 2)),
-    ]
-    for v_idx, (r2, y0, seg_pair) in enumerate(vert_bands):
-        s_k = 3 + v_idx
-        slots_64 = []
-        for col_32 in range(32):
-            for seg_i in seg_pair:
-                slots_64.append((r2 * 32 + col_32) * 7 + seg_i + 1)
-        enc = ["0 0" if k[2] is None else f"{slots_64[k[2]]} {slots_64[k[2]]}" for k in v_knots]
-        cmds.append(f"q 28 {y0} 704 9 re W n 1 0 0 1 28 0 cm /S{s_k} sh Q")
-        sh_dicts.append(
-            f"/S{s_k}<</ShadingType 2/ColorSpace 7 0 R/Coords 10 0 R"
-            f"/Function<</FunctionType 3/Domain[0 1]/Functions 11 0 R/Bounds 12 0 R/Encode[{' '.join(enc)}]>>>>"
-        )
-
+    # Full-width horizontal band separators + per-cell vertical stencil mask in opaque /BM /Normal
+    horiz_seps = " ".join(
+        f"26 {by - 3} 708 2 re 26 {by + 2} 708 1 re 26 {by + 12} 708 1 re "
+        f"26 {by + 16} 708 1 re 26 {by + 26} 708 1 re 26 {by + 30} 708 2 re"
+        for by in (56, 104)
+    ) + " f"
     cell_mask = (
         "-3 43 6 104 re "
         "-6 54 12 5 re -6 68 12 5 re -6 82 12 5 re "
@@ -1025,7 +1022,7 @@ def build_polyglot(nonce_16b: bytes = DEFAULT_NONCE) -> bytes:
         "-6 54 12 5 re -6 68 12 5 re -6 82 12 5 re "
         "-6 102 12 5 re -6 116 12 5 re -6 130 12 5 re f"
     )
-    cmds.append("q 0.955 0.965 0.988 rg 1 0 0 1 28 0 cm")
+    cmds.append(f"q /BMN gs 0.955 0.965 0.988 rg {horiz_seps} 1 0 0 1 28 0 cm")
     for _ in range(32):
         cmds.append(cell_mask)
         cmds.append("1 0 0 1 22 0 cm")
@@ -1034,6 +1031,15 @@ def build_polyglot(nonce_16b: bytes = DEFAULT_NONCE) -> bytes:
     cs_comp = zlib.compress(("\n".join(cmds) + "\n").encode(), 9)
     cnames = " ".join(["/Cyan", "/Magenta", "/Yellow", "/Black"] + [f"/a{i}" for i in range(4, 25)])
     dom25 = "0 1 " * 25
+    gs_dict = (
+        "/BMN<</SM 1.0/BM/Normal>>"
+        "/BMM<</BM/Multiply>>"
+        "/BMD<</BM/Difference>>"
+        "/BMB<</BM/ColorBurn>>"
+        "/BMG<</BM/ColorDodge>>"
+        "/BMC<</BM/Color>>"
+        "/BMS<</BM/Screen>>"
+    )
 
     # 16-byte iNES 1.0 Header (Mapper 0 NROM-128: 1x16KB PRG-ROM, 0x8KB CHR-ROM -> 8KB CHR-RAM)
     buf = bytearray(b"NES\x1a\x01\x00\x00\x00" + b"\x00" * 8)
@@ -1047,23 +1053,18 @@ def build_polyglot(nonce_16b: bytes = DEFAULT_NONCE) -> bytes:
         2: b"2 0 obj\n<</Type/Pages/Kids[3 0 R]/Count 1>>\nendobj\n",
         3: (
             f"3 0 obj\n<</Type/Page/Parent 2 0 R/MediaBox[0 0 760 220]/Resources<<"
-            f"/ExtGState<</G<</SM 1.0>>>>"
-            f"/Font<</F1<</Subtype/Type1/BaseFont/Helvetica-Bold>>/F2<</Subtype/Type1/BaseFont/Courier-Bold>>>>"
-            f"/Shading<<{''.join(sh_dicts)}>>"
+            f"/ExtGState<<{gs_dict}>>"
+            f"/Font<</F1<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold>>/F2<</Type/Font/Subtype/Type1/BaseFont/Courier-Bold>>>>"
+            f"/Shading<<{sh_dict}>>"
             f">>/Contents 6 0 R>>\nendobj\n"
         ).encode(),
         4: f"4 0 obj\n<</FunctionType 4/Domain[{dom25}]/Range[0 1 0 1 0 1]/Filter/FlateDecode/Length {len(ps_comp)}>>\nstream\n".encode() + ps_comp + b"\nendstream\nendobj\n",
         6: f"6 0 obj\n<</Filter/FlateDecode/Length {len(cs_comp)}>>\nstream\n".encode() + cs_comp + b"\nendstream\nendobj\n",
         7: f"7 0 obj\n[/DeviceN[{cnames}]/DeviceRGB 4 0 R]\nendobj\n".encode(),
-        8: f"8 0 obj\n[{fns_64}]\nendobj\n".encode(),
-        9: f"9 0 obj\n[{bnds_64}]\nendobj\n".encode(),
-        10: b"10 0 obj\n[0 0 704 0]\nendobj\n",
-        11: f"11 0 obj\n[{fns_v}]\nendobj\n".encode(),
-        12: f"12 0 obj\n[{bnds_v}]\nendobj\n".encode(),
     }
 
     offs = {}
-    for oid in (1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12):
+    for oid in (1, 2, 3, 4, 6, 7):
         offs[oid] = len(buf)
         buf.extend(b" " * 15 + b"\n")
         buf.extend(objs[oid])
@@ -1080,16 +1081,16 @@ def build_polyglot(nonce_16b: bytes = DEFAULT_NONCE) -> bytes:
     # Suffix `)     >>\nstream\n` is exact 16 bytes -> 16,240..16,255,
     # placing nonce_16b at exact word-aligned offsets 16,224..16,239 (W[8..11] of Block 253)!
     obj5_hdr_core = (
-        f"5 0 obj\n<</FunctionType 0/Domain[0 449]/Range[{dom25}]/Size[2]/BitsPerSample 16/Length 100/V(".encode()
+        f"5 0 obj\n<</FunctionType 0/Domain[0 63]/Range[{dom25}]/Size[2]/BitsPerSample 16/Length 100/V(".encode()
         + nonce_16b
         + b")     >>\nstream\n"
     )
     offs[5] = 16256 - len(obj5_hdr_core) - 16
 
-    xr = bytearray(b"xref\n0 13\n0000000000 65535 f \n")
-    for i in range(1, 13):
+    xr = bytearray(b"xref\n0 8\n0000000000 65535 f \n")
+    for i in range(1, 8):
         xr.extend(f"{offs[i]:010d} 00000 n \n".encode())
-    xr.extend(b"trailer\n<</Size 13/Root 1 0 R>>\n")
+    xr.extend(b"trailer\n<</Size 8/Root 1 0 R>>\n")
     buf.extend(xr)
     assert len(buf) < offs[5]
     buf.extend(b"%" * (offs[5] - 1 - len(buf)) + b"\n")
